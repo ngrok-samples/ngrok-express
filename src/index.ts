@@ -132,7 +132,11 @@ async function openSession(hint: string): Promise<Session> {
       .clientInfo("ngrok-express", packageVersion)
       .connect();
   } catch (err) {
-    throw new Error(`ngrok failed to connect: ${(err as Error).message}\n${hint}`, { cause: err });
+    const wrapped = new Error(`ngrok failed to connect: ${(err as Error).message}\n${hint}`, { cause: err });
+    // Keep the SDK's ngrok error code (e.g. ERR_NGROK_105) where callers already look for it.
+    const { errorCode } = err as { errorCode?: string };
+    if (errorCode) Object.assign(wrapped, { errorCode });
+    throw wrapped;
   }
 }
 
