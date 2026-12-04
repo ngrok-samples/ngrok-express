@@ -1,0 +1,44 @@
+{
+  "name": "@ngrok/express",
+  "version": "0.1.0",
+  "description": "Put an Express app online through ngrok in one call, with no separate binary.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ngrok-samples/ngrok-express.git"
+  },
+  "homepage": "https://github.com/ngrok-samples/ngrok-express#readme",
+  "bugs": {
+    "url": "https://github.com/ngrok-samples/ngrok-express/issues"
+  },
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "prepare": "npm run build",
+    "test": "tsc -p tsconfig.test.json && node --test 'dist-test/**/*.test.js'"
+  },
+  "dependencies": {
+    "@ngrok/ngrok": "^1.7.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^26.1.2",
+    "express": "^5.1.0",
+    "typescript": "^7.0.2"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

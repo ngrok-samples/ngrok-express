@@ -1,0 +1,366 @@
+# ngrok + Express Integration — Design Sketch (v0)
+
+Fourth in the "ngrok SDK + popular framework" series, after
+[`ngrok-nextjs`](../ngrok-nextjs) (JS SDK + Next.js), [`ngrok-axum`](../ngrok-axum) (Rust SDK +
+Axum), and [`ngrok-fastapi`](../ngrok-fastapi) (Python SDK + FastAPI). This one targets the same
+JS SDK as the first project — `@ngrok/ngrok` — against Express instead of Next.js.
+
+**Methodology note, up front:** the other three designs leaned heavily on live, empirical
+verification — real tunnels, real deadlocks, real collisions, hit and fixed before being written
+down as fact. The first draft of this doc came from source reading only (`@ngrok/ngrok`'s own
+`index.js`/`index.d.ts`, the SDK's shipped Express example, the prior DESIGN.md files) plus web
+research. Since then, `forward` and `listen` have both been run against real tunnels on macOS;
+anything marked "confirmed live" below was. **Risks and drift** lists what still hasn't been.
+
+## Research: why Express
+
+**Popularity — biggest base, not fastest-growing.** Multiple 2026 trackers (figures disagree by
+source, treat as rough) put Express at roughly 76–92M weekly npm downloads, still dwarfing
+Fastify (~4–9M) and NestJS (~5–25M depending on whether only `@nestjs/core` is counted). But
+unlike FastAPI's confirmed overtake-and-grow story, the same trackers agree Express's downloads
+have been essentially flat since 2021 while Fastify's have roughly tripled, and most of Express's
+volume is attributed to existing codebases rather than new ones. The honest framing is "largest
+installed base by a wide margin," not "fastest-growing" — don't reuse the FastAPI pitch here, it
+isn't true for Express.
+
+**Usage shape matters more than the download count.** Express skews heavily toward backend
+APIs and webhook receivers (Stripe, Twilio, Slack, GitHub webhook handlers; NestJS's HTTP layer
+defaults to Express underneath) rather than something a human opens directly in a browser the way
+a Next.js page is. That shifts the relevant pain point even further toward "my webhook URL needs
+to be stable and registered somewhere," and further away from `ngrok-nextjs`'s "share WIP with a
+client" base layer — Express mostly doesn't have that base layer at all.
+
+**Distribution signal, found by reading the SDK's own repo, not searching docs.**
+`github.com/ngrok/ngrok-javascript` already ships a dedicated `examples/express/` directory
+(`ngrok-express.js`, `ngrok-express-quickstart.js`) — Express is one of the small set of
+frameworks the official JS SDK demonstrates against directly, same signal Axum had with its own
+Cargo feature. But a search for an official `ngrok.com/docs/using-ngrok-with/express` page (the
+same page FastAPI has, that Flask/Django don't) turned up nothing — the framework with the
+easiest, most-already-built path has no dedicated docs placement. That gap is real and narrow
+enough that fixing the docs page alone might be worth weighing against building a package at all
+(see **Open questions**).
+
+## The problem — confirmed by reading the SDK's own shipped tooling, not assumed
+
+This is not a cold start (Next.js) or a regression (Axum). **Express binding is already solved,
+and solved elegantly, inside `@ngrok/ngrok` itself.**
+
+Read `index.js` directly: the SDK exports `ngrok.listen(app, listener?)`. Passed only an Express
+`app`, it opens a default listener (`NGROK_AUTHTOKEN` from env, plain HTTP endpoint), then:
+
+1. Tries to bind the *real* Express server onto a local Unix domain socket (a named pipe on
+   Windows) via `app.listen({ path: <generated-socket-path> })` — this works because Express's
+   `app.listen()` forwards its arguments straight through to `http.Server.listen()`, which accepts
+   that form.
+2. Falls back to a random local TCP port (`asyncListen(server, { host: "localhost", port: 0 })`)
+   only if the pipe attempt throws.
+3. Calls `listener.forward(...)` at whichever address actually got bound.
+
+Passed a pre-built `listener` instead (the SDK's own `ngrok-express.js` example does this:
+`session.httpEndpoint().allowCidr(...).oauth(...).requestHeader(...).listen()`, then
+`ngrok.listen(app, listener)`), the exact same binding mechanism applies on top of a fully
+configured endpoint. So **the full config surface — domain, Traffic Policy, pooling, binding —
+is already reachable today**, through the standard builder chain, with zero SDK changes needed.
+This is a different situation from FastAPI's `ngrok-asgi`: that gap existed because it's a *CLI*
+with a fixed, already-shipped flag parser missing `--traffic-policy`/`--pooling-enabled`/
+`--binding`. Express has no CLI in the way — it's just JS code calling a builder — so there's no
+equivalent flag gap to fill.
+
+**So the real, narrower gap: not "can this be done," but "is it packaged the way the rest of the
+family already packages it."** No config file, no collision guard, no env var sync, no first-run
+"register this webhook URL" checklist — `ngrok.listen(app)` is a primitive, not a finished DX
+layer, the same relationship `ngrok.forward()`/`ngrok-asgi` had to `ngrok-axum`/`ngrok-fastapi`
+before those were built. Flagging now, explicitly: this is a thinner justification than either
+prior project had (Axum had a filed GitHub issue and a confirmed regression; FastAPI had
+confirmed-missing CLI flags) — worth pitching as closing a packaging/DX gap, not a technical one.
+
+## Shape of the solution
+
+A library, not a CLI — same fork as Axum/FastAPI: the developer already owns the `app` instance,
+there's no black-box dev command (no `next dev` equivalent) to wrap.
+
+**Revised: build both, don't pick one.** Earlier drafts of this doc framed Option A (forward to a
+port) and Option B (wrap `ngrok.listen(app, listener)`) as a single either/or decision. That framing
+doesn't hold up: the JS SDK itself already exposes both as first-class, general mechanisms — plain
+`forward()`/`listenAndForward(addr)` (works in every language SDK) and the `ngrok.listen(server)`
+bridge (JS-specific, but generic to *any* in-process Node server object, not Express-specific).
+Forcing a single choice would mean picking a winner between two mechanisms the SDK deliberately
+keeps both of.
+
+The reason `ngrok-nextjs` only has one option is structural, not a precedent to follow: it spawns
+`next dev` as a **separate child process**, so it never holds an in-process reference to whatever
+server `next dev` creates internally — `forward()` is the only mechanism it could ever use, not one
+it chose over the other. Express has no such constraint: the developer always constructs `app`
+themselves, in the same process, so both mechanisms are genuinely available — the choice is a real
+one, and it's the *caller's* choice to make, not this library's:
+
+- **`forward(port, config)`** — mirrors the rest of the family. The caller keeps calling
+  `app.listen(port)` themselves; this just opens a listener and `forward()`s to
+  `localhost:<port>`. Reuses `ngrok-nextjs`'s `tunnels.ts` logic directly (see **Risks and
+  drift**). Fits a caller who already has a fixed port for another reason — existing `app.listen()`
+  call, other local tooling pointed at that port, wanting `localhost:<port>` reachable
+  side-by-side with the public URL.
+- **`listen(app, config)`** — wraps `ngrok.listen(app, listener)`. This library makes the
+  `app.listen()` call on the caller's behalf (via the socket-handle trick above), so there's no
+  port to configure or coordinate at all. Fits a caller starting fresh who doesn't care about a
+  specific local port. This is also what the SDK's own shipped example already does.
+
+These aren't equivalent, though — see **Confirmed live** below for a real, now-verified difference
+between them that has to be documented prominently, not left for someone to discover by accident.
+
+## Confirmed live: `forward` and `listen` fail very differently when ngrok can't connect
+
+Built both as real scripts against a real Express app and ran each with a deliberately invalid
+authtoken, to see what happens when the ngrok connection itself fails (not a hypothetical —
+misconfigured token, network blip, account issue):
+
+- **`forward`-style**: `app.listen(3000)` runs first and succeeds independently. When the
+  subsequent ngrok connect attempt failed, the Express server kept serving real local traffic the
+  whole time — confirmed via `curl http://localhost:3000` returning a real `200` and the real
+  response body, with the ngrok connect failure caught and logged separately. **The app degrades
+  gracefully: no tunnel, but still a working local server.**
+- **`listen`-style**: `ngrok.listen(app)` connects the ngrok session *before* it ever calls
+  `app.listen()` internally (confirmed by reading `defaultListener()`/`ngrokListen()` in the SDK's
+  `index.js`). The same failure crashed the whole process with an unhandled rejection —
+  **Express never bound to anything at all, not even locally.** There is no local fallback: the
+  app's availability is entirely coupled to ngrok's.
+
+This is a real, now-verified reliability asymmetry, not a cosmetic API difference. It has to be
+called out clearly wherever `listen()` is documented — a caller choosing it is implicitly accepting
+that their app won't run locally either if ngrok is unreachable or misconfigured.
+
+**`listen()`'s happy path, also confirmed live (macOS).** With a real authtoken, a live tunnel
+reached an Express app bound by `ngrok.listen(app)` (`200` on every request), with no TCP port
+open. The SDK's socket placement falls through in this order, each step confirmed by forcing the
+one before it to fail:
+
+| Situation | Where Express binds | Served via tunnel |
+|---|---|---|
+| Working directory writable | `.ngrok/tun-<id>.sock` in the working directory | Yes |
+| Working directory read-only | OS temp dir (`/var/folders/.../T/tun-<id>.sock` on macOS) | Yes |
+| Working directory and temp dir both read-only | Random local TCP port (`[::1]:<port>`) | Yes |
+
+The socket file is owner-only (`srwx------`) and is removed on a clean exit (SIGTERM); the
+`.ngrok/` directory itself is left behind, empty. On the TCP fallback the SDK prints `Using TCP
+socket. Error: ...` through `console.debug`, so the fallback isn't fully silent, but it's easy to
+miss. That's why `listen()`'s return value reports what was actually bound.
+
+**Linux and Windows aren't ours to verify.** `listen()` delegates straight to `ngrok.listen()`, so
+socket placement on every platform is the SDK's own code (`generatePipeFilename`), identical for
+any SDK user. A platform bug there is an SDK bug to report upstream. Reading that function settles
+what our README needs: Linux follows the same path as macOS, and Windows returns a named pipe
+(`\\.\pipe\tun-<id>.sock`) before ever trying the working directory, so `.ngrok/` never appears on
+Windows.
+
+## Confirmed live: collision behavior on Express
+
+Ran against Express on `@ngrok/ngrok`, using `ngrok.listen(app, listener)`:
+
+| Scenario | Result |
+|---|---|
+| Same session, same URL, no pooling | Both listeners open on the identical URL with no error. One silently gets no traffic. |
+| Same session, same URL, pooling on both | Both open, and both receive traffic (8/2 split over 10 requests: load-balanced, not even). |
+| Separate sessions, same URL, no pooling | Second session's listener is rejected with `ERR_NGROK_334`; the first keeps serving. |
+
+So the guard is needed for `forwardMany`/`listenMany`, and one session per call is safe:
+same-URL claims across calls fail loudly on ngrok's side.
+
+**Correction for all four siblings:** which listener wins in the no-pooling case is not
+predictable. Three runs of the same scenario sent 10/10 requests to the first listener, then
+10/10 to the first again, then 10/10 to the second; the `ngrok-gin` live test went mostly to the
+second. The guard comments and user-facing error messages in `ngrok-nextjs`, `ngrok-axum`,
+`ngrok-fastapi`, and `ngrok-gin` all say "only the most recently opened listener actually
+receives traffic," which these runs disprove. `ngrok-express`'s copy of the guard says instead:
+only one of them receives traffic, which one isn't predictable, and the others go silently
+unreachable.
+
+## Decided: `forward()` leads, `listen()` is a thin wrapper over the SDK
+
+- **`forward()` is the default** in the README and examples. It degrades gracefully, it matches
+  the rest of the family, and it matches the SDK's own README, whose documented front door is
+  `ngrok.forward()` ("the easiest way to start an ngrok session").
+- **`listen()` delegates straight to `ngrok.listen(app, builtListener)`** and adds no fallback of
+  its own. It inherits the SDK's existing behavior: bind to a Unix socket (a named pipe on
+  Windows), and if that bind fails, bind to a random local TCP port instead. No fallback when the
+  tunnel fails to connect. A fallback for that case would either need a port from the caller
+  (which is just `forward()`) or bind a random port the caller can't predict, so it adds little.
+- **On top of the SDK, `listen()` adds only:** a clear error when the connect fails ("ngrok
+  failed to connect, so this app never started; use `forward()` if Express should keep running
+  locally"), and a return value that reports what the app actually bound to (socket path or
+  fallback port), so the TCP fallback isn't silent.
+- **The `.ngrok/` side effect is ours to document, but it doesn't need a `.gitignore` entry.**
+  The SDK's socket placement tries `.ngrok/tun-<id>.sock` in the current directory first (likely
+  to stay under the ~104-character Unix socket path limit; macOS's temp dir is long). Neither the
+  SDK's README nor its own `.gitignore` mentions this directory. Tested live inside a git repo:
+  `git status` reports neither the socket file nor the empty `.ngrok/` directory left after exit,
+  since git only tracks regular files and symlinks. So our README just explains why a `.ngrok/`
+  directory shows up in the project on macOS and Linux (and that it's safe to delete), with no
+  `.gitignore` step. On Windows the SDK uses a named pipe instead, so no directory appears.
+- **`listen(server)` is barely documented upstream.** The SDK README never describes it in
+  prose; it appears only through the linked Express example. Building on it is fine, but it's a
+  less-trodden path than `forward()`, which is one more reason `forward()` leads.
+
+## Core API sketch
+
+```ts
+import express from "express";
+import { forward, listen } from "@ngrok/express";
+
+const app = express();
+app.get("/", (req, res) => res.send("hello"));
+
+const config = {
+  url: "https://myapp.ngrok.app", // scheme required; omit = account's default dev domain
+  pooling: false,
+  trafficPolicy: `
+on_http_request:
+  - actions:
+      - type: basic-auth
+        config:
+          credentials:
+            - "user:password123"
+`,
+  binding: undefined,           // "public" | "internal" | "kubernetes"
+};
+
+// Option A — you already own app.listen(port). Degrades gracefully if ngrok can't connect.
+app.listen(3000);
+const tunnelA = await forward(3000, config);
+
+// Option B — @ngrok/express makes the app.listen() call for you. No local fallback if ngrok
+// can't connect — confirmed live, see "Confirmed live" above.
+const tunnelB = await listen(app, config);
+
+console.log(`listening at ${tunnelA.url}`);
+```
+
+For several endpoints in one call (one session, collision guard first):
+
+```ts
+await forwardMany([
+  { port: 3000, url: "https://api.myapp.ngrok.app" },
+  { port: 4000, url: "https://admin.myapp.ngrok.app", trafficPolicy: oauthPolicy },
+]);
+await listenMany([
+  { app: publicApi, url: "https://api.myapp.ngrok.app" },
+  { app: adminApp, url: "https://admin.myapp.ngrok.app", trafficPolicy: oauthPolicy },
+]);
+```
+
+As built (v0.1.0): `forward()` resolves to `{ url, close() }`, `listen()` to
+`{ url, boundTo, close() }`, and the `*Many` forms to `{ endpoints, close() }`. `forward()` builds
+the listener and calls `listenAndForward(\`http://localhost:${port}\`)`. `listen()` builds the same
+listener with `listen(false)` (so the SDK doesn't bind a throwaway port), creates the server with
+`http.createServer(app)`, and passes both to `ngrok.listen(server, listener)`. URLs and collisions
+are validated before any connection is attempted.
+
+## Found while building: three `@ngrok/ngrok` issues on the `listen` path
+
+All three were reproduced with the raw SDK, with no `ngrok-express` code involved, and are worked
+around in v0.1.0. They're worth reporting to `ngrok-javascript`, since every direct `ngrok.listen()`
+user hits them too.
+
+1. **Two `ngrok.listen()` calls disable Ctrl+C.** Each call registers a SIGINT/SIGTERM handler
+   that skips itself whenever another handler exists, meant to defer to the app's own. After two
+   calls, each handler sees the other and skips, and the registered handlers stop Node's default
+   exit. Reproduced: one call exits on SIGINT, two don't. Workaround: remove the handlers each
+   `ngrok.listen()` call adds, and install one process-wide handler that closes every open
+   `listen()` tunnel and then re-sends the signal (verified: exit code 130, sockets removed). It
+   still defers to an app-registered handler.
+2. **`session.close()` doesn't release the `listen` path.** `ngrok.listen()` starts a forwarding
+   task that `session.close()` alone doesn't end, so the process never exits, even though Node
+   reports no active handles. `listenAndForward` doesn't have this problem. Workaround: close each
+   listener before the session (verified: exits in about 1s instead of hanging).
+3. **`ngrok.listen()` is mistyped.** It's declared as
+   `listen(server: net.Server, listener?: Listener): Listener`, but it's async and resolves to the
+   server, and the `net.Server` parameter type rejects an Express `app`. Workaround: create the
+   server ourselves with `http.createServer(app)`, which is also what gives us a handle to close
+   and an address to report in `boundTo`.
+
+## Config surface — same conclusions, not re-derived a fourth time
+
+`Config`: `url`, `pooling`, `trafficPolicy`, `binding` — identical reasoning as all three prior
+projects. The granular per-module builder methods (`basicAuth`, `oauth`, `allowCidr`, header
+manipulation, etc.) are superseded by Traffic Policy (confirmed against ngrok's actions reference
+in the first project); `binding` stays standalone since it has no Traffic Policy equivalent (also
+already confirmed, twice). Not re-checking either conclusion here — they're SDK-agnostic ngrok
+platform facts, already verified against the primary source.
+
+## Risks and drift from the established pattern
+
+- **Live-verified.** Confirmed live on macOS: the failure-mode asymmetry between `forward` and
+  `listen`, `listen()`'s happy path, all three socket placements, and the three collision
+  scenarios (see the **Confirmed live** sections). Socket placement on Linux and Windows is the
+  SDK's own behavior, inherited unchanged, so it isn't ours to verify.
+- **Decided: copy the shared code, don't extract it (yet).** `ngrok-express` needs the same URL
+  parsing, listener building, and collision guard as `ngrok-nextjs`'s `tunnels.ts`. Same
+  language, same SDK, so this is duplication, not the independent re-derivation Axum and FastAPI
+  did. The alternatives cost more than the duplication: a shared package means publishing and
+  versioning a third package (with `@ngrok/ngrok` as a peer dependency) and re-releasing
+  `ngrok-nextjs` to adopt it, all to share roughly 70 lines of pure functions
+  (`parseEndpointUrl`, `validateUrlGroups`, `buildListener`) between two consumers. Merging the
+  repos is bigger still, and moving the collision guard into `@ngrok/ngrok` changes behavior for
+  every SDK user, which is the SDK owners' call. The copied code carries a comment pointing back
+  to `ngrok-nextjs/src/tunnels.ts`. **Revisit when** a third JS integration appears (Fastify,
+  Hono, Koa) or the collision logic needs the same change in both copies.
+- **Weaker "why a library" case than either prior project.** Axum's problem was a filed GitHub
+  issue and a confirmed ergonomics regression; FastAPI's was confirmed-missing CLI flags. Express
+  already has a first-party, already-elegant binding path with the full config surface reachable
+  through it. The gap this project would close is "not packaged like the rest of the family,"
+  which is real but thinner — size the project and the pitch to that, not to the other two's
+  bar.
+- **Binding-mechanism divergence for `listen()`.** Every prior sibling project (and this one's own
+  `forward()`) forwards to an address the caller already bound themselves. `listen()` has
+  `ngrok-express` take over the bind call via a temp Unix socket/named pipe with a TCP fallback —
+  a meaningfully different mechanism from the rest of the family's code, worth a clear callout in
+  the README so it doesn't read as an unexplained inconsistency between sibling projects that are
+  otherwise near-identical. Now compounded by the confirmed reliability asymmetry above: `listen()`
+  isn't just mechanically different, it fails differently too.
+- **Don't reuse FastAPI's growth pitch.** FastAPI's "why" leans on clearly overtaking Flask/Django
+  in share. Express's own 2026 trackers show flat-to-shrinking share even with the largest
+  absolute base — a different, weaker growth story that shouldn't be papered over for narrative
+  consistency with the FastAPI doc.
+- **Decided: one session per call, with a many-endpoint form, matching all four siblings.**
+  `ngrok-nextjs` (`openTunnels`), `ngrok-axum` (`serve_many`), `ngrok-fastapi` (`attach_many`),
+  and `ngrok-gin` (`ServeMany`) all open one session per call, put every endpoint in that call on
+  it, and run the collision guard first. `ngrok-express` does the same: `forwardMany()` and
+  `listenMany()` alongside the single-endpoint forms, with `validateUrlGroups` copied in. This
+  also sidesteps any per-account limit on simultaneous agent sessions, since one call uses one
+  connection however many endpoints it opens. Realistic multi-endpoint cases for Express: two
+  apps in one process (public API and internal admin), or one URL per webhook provider. Many
+  "public webhooks plus authenticated UI" setups can use one endpoint with a path-based Traffic
+  Policy instead.
+- **Don't share a session across calls (the `ngrok-gin` lesson).** `ngrok-gin` originally used a
+  package-level agent, so separate `Serve()` calls shared one session while the guard only
+  checked endpoints within a single call. Two separate same-URL calls collided silently,
+  confirmed live (fixed in ngrok-samples/ngrok-gin#1). The session must be created inside each
+  call, never at module scope. Then a same-URL claim from another call is a cross-session
+  conflict ngrok rejects loudly (`ERR_NGROK_334`, also confirmed live). Same reason to read
+  `NGROK_AUTHTOKEN` at call time: a token loaded from `.env` inside the app still gets picked up.
+
+## Open questions
+
+- **Is a docs page higher leverage than a package?** The concrete gap found here is "SDK already
+  ships an Express example, ngrok.com has no Express docs page." Contributing
+  `using-ngrok-with/express` pointing at the SDK's existing example is a much smaller, more
+  contained fix than a new package — worth sizing against each other before committing to build
+  `ngrok-express` at all.
+- **Naming** — checked directly against the npm registry (all three return 404, i.e. free):
+  `ngrok-express`, `@ngrok/express`, `express-ngrok`. `@ngrok/express` matches the established
+  `@ngrok/nextjs` scoping.
+- **Distribution** — same open question as all three prior projects: value is contingent on this
+  showing up somewhere discoverable (ngrok's own docs, or the SDK repo's own README), not just
+  existing as an unlisted package.
+
+## Phasing (tentative, pending the open questions above)
+
+- **v0** — both `forward(port, config)` and `listen(app, config)`, with the config and
+  collision-guard logic copied from `ngrok-nextjs` (already written and live-tested there). The reliability
+  asymmetry between them (see **Confirmed live**) ships documented prominently from day one, not
+  patched in after someone hits it.
+- **v1** — first-run checklist mirroring `ngrok-nextjs`'s OAuth-callback reminder, but for
+  webhook URL/signing-secret registration (Stripe, Twilio, Slack, GitHub) — the more central use
+  case for Express specifically.
+- **v2** — nothing proposed yet. Neither Axum's connection-loop fix nor FastAPI's
+  provider-redirect automation has an obvious Express analogue; revisit once v0 is live-verified
+  rather than speculating further now.

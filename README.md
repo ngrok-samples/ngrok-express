@@ -1,0 +1,141 @@
+# @ngrok/express
+
+Put an Express app on a public URL with one call. Built on ngrok's official JavaScript SDK, so there's no ngrok binary to install.
+
+```js
+import express from "express";
+import { forward } from "@ngrok/express";
+
+const app = express();
+app.get("/", (req, res) => res.send("hello"));
+
+app.listen(3000, async () => {
+  const tunnel = await forward(3000);
+  console.log(`online at ${tunnel.url}`);
+});
+```
+
+## Setup
+
+1. Sign up at [ngrok.com](https://ngrok.com) and copy your authtoken from [the dashboard](https://dashboard.ngrok.com/get-started/your-authtoken).
+2. Set it as the `NGROK_AUTHTOKEN` environment variable. It's read when you call `forward()` or `listen()`, so loading it from a `.env` file at startup works too.
+3. Install the package:
+
+   ```sh
+   npm install @ngrok/express
+   ```
+
+Without a `url` option, your app gets your account's dev domain, which stays the same across restarts. That makes it a stable URL to register for webhooks or OAuth callbacks.
+
+## Choose `forward()` or `listen()`
+
+Both put your app online. They differ in who starts the server and what happens when ngrok can't connect.
+
+| | `forward(port)` | `listen(app)` |
+|---|---|---|
+| Who starts the server | You, with `app.listen(port)` | `@ngrok/express` |
+| Local access | `http://localhost:<port>` keeps working | No local port by default |
+| If ngrok can't connect | The promise rejects, and your app keeps serving locally | The promise rejects, and your app never starts |
+
+Use `forward()` if you already call `app.listen()`, or want to hit your app on `localhost` while it's also public. Use `listen()` if you don't care about a local port.
+
+### `forward(port, options?)`
+
+Start your app as usual, then open a tunnel to its port. Catch the rejection so a failed tunnel doesn't take your local server down with it:
+
+```js
+app.listen(3000, async () => {
+  try {
+    const tunnel = await forward(3000);
+    console.log(`online at ${tunnel.url}`);
+  } catch (err) {
+    console.error(err.message); // still serving on localhost:3000
+  }
+});
+```
+
+Resolves to `{ url, close() }`.
+
+### `listen(app, options?)`
+
+Hand over your app and get a public URL back. There's no port to pick:
+
+```js
+const tunnel = await listen(app);
+console.log(`online at ${tunnel.url}`);
+```
+
+Resolves to `{ url, boundTo, close() }`. Instead of a port, the SDK binds your app to a socket file that ngrok forwards to directly, and `boundTo` tells you where it ended up:
+
+- `{ kind: "socket", path }` is the usual case. On macOS and Linux the socket goes in a `.ngrok/` directory in your working directory (or your temp directory, if the working directory isn't writable). It's removed when the tunnel closes, and git ignores it, so there's nothing to add to `.gitignore`. Delete the leftover empty `.ngrok/` directory whenever you like. On Windows, it's a named pipe and no directory is created.
+- `{ kind: "tcp", port }` means the SDK couldn't create a socket in either location and fell back to a random local port.
+
+## Options
+
+Both functions take the same options:
+
+| Option | Type | Description |
+|---|---|---|
+| `url` | `string` | The public URL to request, such as `https://myapp.ngrok.app`. Include the scheme. Omit it to use your account's dev domain. |
+| `pooling` | `boolean` | Share one URL across several endpoints, with ngrok load-balancing traffic between them. Required when more than one endpoint uses the same URL. |
+| `trafficPolicy` | `string` | A [Traffic Policy](https://ngrok.com/docs/traffic-policy/) document, in YAML or JSON. Use it for authentication, IP restrictions, header changes, webhook verification, and more. |
+| `binding` | `"public" \| "internal" \| "kubernetes"` | Where the endpoint is reachable from. `internal` requires a `url` ending in `.internal`. |
+
+For example, to require a username and password:
+
+```js
+await forward(3000, {
+  trafficPolicy: `
+on_http_request:
+  - actions:
+      - type: basic-auth
+        config:
+          credentials:
+            - "user:password123"
+`,
+});
+```
+
+## Multiple endpoints
+
+Use `forwardMany()` or `listenMany()` to open several endpoints over a single ngrok connection, for example a public API and an internal admin app in the same process:
+
+```js
+const tunnels = await listenMany([
+  { app: api, url: "https://api.myapp.ngrok.app" },
+  { app: admin, url: "https://admin.myapp.ngrok.app", trafficPolicy: oauthPolicy },
+]);
+for (const endpoint of tunnels.endpoints) console.log(endpoint.url);
+```
+
+Each entry takes the same options as above, plus `port` (for `forwardMany`) or `app` (for `listenMany`). Both resolve to `{ endpoints, close() }`.
+
+If two entries would share a URL without `pooling: true` on each, the call throws before connecting. ngrok accepts that setup without an error, but only one of the endpoints would receive traffic, and which one isn't predictable. Omitting `url` counts as sharing your dev domain.
+
+Many setups don't need a second endpoint at all. To keep `/webhooks` public while requiring login everywhere else, use one endpoint and a Traffic Policy that matches on the request path.
+
+## Shutting down
+
+Call `close()` on whatever `forward()`, `listen()`, or their `Many` versions returned. It closes the endpoints, and for `listen()` it also stops the server and removes the socket.
+
+Ctrl+C also works. For `listen()` tunnels, `@ngrok/express` closes everything before exiting. If your app registers its own `SIGINT` or `SIGTERM` handler, it leaves shutdown to you.
+
+## Development
+
+```sh
+pnpm install
+pnpm build
+pnpm test
+```
+
+The examples in [`examples/`](examples/) run against the built package:
+
+```sh
+NGROK_AUTHTOKEN=<YOUR_AUTHTOKEN> node examples/listen.mjs
+```
+
+See [`DESIGN.md`](DESIGN.md) for the design decisions and what was verified against live ngrok along the way.
+
+## License
+
+MIT
