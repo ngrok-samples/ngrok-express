@@ -1,21 +1,31 @@
 import http from "node:http";
-import { createRequire } from "node:module";
 import ngrok from "@ngrok/ngrok";
 import type { Listener, Session } from "@ngrok/ngrok";
-import { buildListener, validateEndpoints, type EndpointOptions } from "./endpoints.js";
+import { buildListener, forwardAddr, validateEndpoints, type EndpointOptions } from "./endpoints.js";
 
 export type { EndpointOptions } from "./endpoints.js";
 
-const packageVersion = (createRequire(import.meta.url)("../package.json") as { version: string }).version;
+const packageVersion: string = require("../package.json").version;
 
-export interface ForwardEndpoint extends EndpointOptions {
-  // Local port your app is already listening on.
-  port: number;
+export interface SessionOptions {
+  // Defaults to the NGROK_AUTHTOKEN environment variable, read at call time.
+  authtoken?: string;
 }
 
+// A local port (forwarded to as http://localhost:<port>), or any address the
+// SDK accepts, e.g. "https://localhost:8443", "192.168.1.5:3000", or a Unix socket path.
+export type Upstream = number | string;
+
+export interface ForwardEndpoint extends EndpointOptions {
+  upstream: Upstream;
+}
+
+// An Express app (or any request handler), or an http.Server you've created
+// but not started, e.g. to attach a WebSocket server to it.
+export type AppOrServer = http.RequestListener | http.Server;
+
 export interface ListenEndpoint extends EndpointOptions {
-  // An Express app, or any Node request handler.
-  app: http.RequestListener;
+  app: AppOrServer;
 }
 
 // What listen() bound the app to: a Unix socket (a named pipe on Windows), or
@@ -30,47 +40,57 @@ export interface ForwardTunnel {
 export interface ListenTunnel {
   url: string;
   boundTo: BoundTo;
+  server: http.Server;
   close(): Promise<void>;
 }
 
 export interface ForwardTunnels {
-  endpoints: { url: string; port: number }[];
+  endpoints: { url: string; upstream: Upstream }[];
   close(): Promise<void>;
 }
 
 export interface ListenTunnels {
-  endpoints: { url: string; boundTo: BoundTo }[];
+  endpoints: { url: string; boundTo: BoundTo; server: http.Server }[];
   close(): Promise<void>;
 }
 
-// Opens a tunnel to an app you've already started with app.listen(port).
+// Opens a tunnel to an app you've already started, e.g. with app.listen(port).
 // If ngrok can't connect, this rejects but your app keeps serving locally.
-export async function forward(port: number, options: EndpointOptions = {}): Promise<ForwardTunnel> {
-  const tunnels = await forwardMany([{ ...options, port }]);
+export async function forward(
+  upstream: Upstream,
+  options: EndpointOptions & SessionOptions = {},
+): Promise<ForwardTunnel> {
+  const { authtoken, ...endpoint } = options;
+  const tunnels = await forwardMany([{ ...endpoint, upstream }], { authtoken });
   return { url: tunnels.endpoints[0].url, close: tunnels.close };
 }
 
 // Starts your app and puts it online in one call, with no port to choose.
 // If ngrok can't connect, the app never starts: use forward() if it should
 // keep running locally regardless.
-export async function listen(app: http.RequestListener, options: EndpointOptions = {}): Promise<ListenTunnel> {
-  const tunnels = await listenMany([{ ...options, app }]);
-  const [endpoint] = tunnels.endpoints;
-  return { url: endpoint.url, boundTo: endpoint.boundTo, close: tunnels.close };
+export async function listen(app: AppOrServer, options: EndpointOptions & SessionOptions = {}): Promise<ListenTunnel> {
+  const { authtoken, ...endpoint } = options;
+  const tunnels = await listenMany([{ ...endpoint, app }], { authtoken });
+  const [first] = tunnels.endpoints;
+  return { url: first.url, boundTo: first.boundTo, server: first.server, close: tunnels.close };
 }
 
-export async function forwardMany(endpoints: ForwardEndpoint[]): Promise<ForwardTunnels> {
+export async function forwardMany(
+  endpoints: ForwardEndpoint[],
+  sessionOptions: SessionOptions = {},
+): Promise<ForwardTunnels> {
   validateEndpoints(endpoints);
-  const ports = endpoints.map((e) => e.port).join(", ");
+  const targets = endpoints.map((e) => forwardAddr(e.upstream)).join(", ");
   const session = await openSession(
-    `Your app on port ${ports} is still running; only the tunnel is down.`,
+    sessionOptions,
+    `Your app at ${targets} is still running; only the tunnel is down.`,
   );
 
   try {
     const opened = [];
     for (const entry of endpoints) {
-      const listener = await buildListener(session, entry).listenAndForward(`http://localhost:${entry.port}`);
-      opened.push({ url: requireUrl(listener.url()), port: entry.port });
+      const listener = await buildListener(session, entry).listenAndForward(forwardAddr(entry.upstream));
+      opened.push({ url: requireUrl(listener.url()), upstream: entry.upstream });
     }
     return { endpoints: opened, close: () => session.close() };
   } catch (err) {
@@ -79,9 +99,14 @@ export async function forwardMany(endpoints: ForwardEndpoint[]): Promise<Forward
   }
 }
 
-export async function listenMany(endpoints: ListenEndpoint[]): Promise<ListenTunnels> {
+export async function listenMany(
+  endpoints: ListenEndpoint[],
+  sessionOptions: SessionOptions = {},
+): Promise<ListenTunnels> {
   validateEndpoints(endpoints);
+  validateServers(endpoints);
   const session = await openSession(
+    sessionOptions,
     "The app was never started. Use forward() instead if it should keep running locally when ngrok can't connect.",
   );
 
@@ -102,12 +127,12 @@ export async function listenMany(endpoints: ListenEndpoint[]): Promise<ListenTun
       // binds our server instead.
       const listener = await buildListener(session, entry).listen(false);
       listeners.push(listener);
-      const server = http.createServer(entry.app);
+      const server = typeof entry.app === "function" ? http.createServer(entry.app) : entry.app;
       servers.push(server);
       // Typed as returning a Listener, but it's async and resolves once the
       // server is bound.
       await withoutSdkSignalHandlers(() => ngrok.listen(server, listener));
-      opened.push({ url: requireUrl(listener.url()), boundTo: boundTo(server) });
+      opened.push({ url: requireUrl(listener.url()), boundTo: boundTo(server), server });
     }
     const close = async () => {
       openListenTunnels.delete(close);
@@ -123,14 +148,32 @@ export async function listenMany(endpoints: ListenEndpoint[]): Promise<ListenTun
   }
 }
 
+// ngrok.listen() binds the server itself, so it can't take one that's already
+// listening (or the same one twice). Catch that before connecting.
+function validateServers(endpoints: ListenEndpoint[]): void {
+  const seen = new Set<http.Server>();
+  endpoints.forEach(({ app }, i) => {
+    if (typeof app === "function") return;
+    if (app.listening) {
+      throw new Error(
+        `The server at index ${i} is already listening. Pass it to listen() before starting it, ` +
+          "or use forward() with its address instead.",
+      );
+    }
+    if (seen.has(app)) throw new Error(`The server at index ${i} appears more than once.`);
+    seen.add(app);
+  });
+}
+
 // One session per call, never shared at module scope: a same-url claim from
 // another call then fails loudly (ERR_NGROK_334) instead of colliding silently.
-async function openSession(hint: string): Promise<Session> {
+async function openSession(options: SessionOptions, hint: string): Promise<Session> {
+  const builder = new ngrok.SessionBuilder();
+  if (options.authtoken) builder.authtoken(options.authtoken);
+  else builder.authtokenFromEnv();
+
   try {
-    return await new ngrok.SessionBuilder()
-      .authtokenFromEnv()
-      .clientInfo("ngrok-express", packageVersion)
-      .connect();
+    return await builder.clientInfo("ngrok-express", packageVersion).connect();
   } catch (err) {
     const wrapped = new Error(`ngrok failed to connect: ${(err as Error).message}\n${hint}`, { cause: err });
     // Keep the SDK's ngrok error code (e.g. ERR_NGROK_105) where callers already look for it.

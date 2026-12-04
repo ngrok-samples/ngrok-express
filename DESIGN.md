@@ -277,6 +277,32 @@ user hits them too.
    server ourselves with `http.createServer(app)`, which is also what gives us a handle to close
    and an address to report in `boundTo`.
 
+## Added after a gap review against the raw SDK
+
+Comparing v0.1.0 with what `@ngrok/ngrok` lets an Express app do directly turned up four
+regressions, all fixed before publishing and verified live through an `npm pack` install:
+
+1. **`listen()` takes your own `http.Server` and returns the server.** It used to create the server
+   internally and hide it, so WebSocket libraries (socket.io, `ws`), which attach to the server,
+   couldn't be used. Now `app` can be a request handler or an unstarted `http.Server`, and the result
+   includes `server`. A server that's already listening, or the same server passed twice, is rejected
+   before connecting. Verified: a WebSocket round-trip through the tunnel.
+2. **`forward()` takes any upstream, not just a port.** `upstream: number | string`, using the
+   `forwardAddr` copied from `ngrok-nextjs` (a number means `http://localhost:<port>`, a string is
+   passed through). Renamed from `port` to match `ngrok-nextjs`. Verified: forwarding to an app bound
+   only to `127.0.0.1`.
+3. **Ships CommonJS instead of ESM-only.** ESM-only broke `require()` on Node versions below those
+   that support `require()` of ESM, while `engines` claims Node 18. Node's `import` can load
+   CommonJS, named exports included, on every supported version, so one CommonJS build covers both;
+   a dual build would add a second output for no gain. Verified on Node 23: `require()` and named
+   `import` both work, with no warning. Node 18 not run here.
+4. **An `authtoken` option.** It falls back to `NGROK_AUTHTOKEN`. It's a session option, so the
+   `*Many` forms take it in a second argument. Verified: connecting with the env var unset.
+
+Still deliberately left out: the SDK's other session options (custom CAs, `serverAddr`, heartbeat
+and reconnect tuning, disconnect callbacks), listener introspection (`id()`, `metadata()`), logging,
+and a signal for when a tunnel stops (blocked on the SDK itself; see AGENT-1475).
+
 ## Config surface — same conclusions, not re-derived a fourth time
 
 `Config`: `url`, `pooling`, `trafficPolicy`, `binding` — identical reasoning as all three prior

@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import { test } from "node:test";
-import { forwardMany, listenMany } from "./index.js";
+import { forwardMany, listen, listenMany } from "./index.js";
 
 const handler = () => {};
 
-// These run without an authtoken: the collision check has to reject before any
+// These run without an authtoken: each check has to reject before any
 // connection is attempted, or they'd fail with a connect error instead.
 test("forwardMany: rejects a same-url collision before connecting", async () => {
-  await assert.rejects(forwardMany([{ port: 3000 }, { port: 4000 }]), /would all share/);
+  await assert.rejects(forwardMany([{ upstream: 3000 }, { upstream: 4000 }]), /would all share/);
 });
 
 test("listenMany: rejects a same-url collision before connecting", async () => {
@@ -15,5 +16,26 @@ test("listenMany: rejects a same-url collision before connecting", async () => {
 });
 
 test("forwardMany: rejects a url with no scheme before connecting", async () => {
-  await assert.rejects(forwardMany([{ port: 3000, url: "app.ngrok.app" }]), /must include a scheme/);
+  await assert.rejects(forwardMany([{ upstream: 3000, url: "app.ngrok.app" }]), /must include a scheme/);
+});
+
+test("listen: rejects a server that's already listening before connecting", async () => {
+  const server = http.createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  try {
+    await assert.rejects(listen(server), /already listening/);
+  } finally {
+    server.close();
+  }
+});
+
+test("listenMany: rejects the same server passed twice before connecting", async () => {
+  const server = http.createServer(handler);
+  await assert.rejects(
+    listenMany([
+      { app: server, url: "https://a.ngrok.app" },
+      { app: server, url: "https://b.ngrok.app" },
+    ]),
+    /appears more than once/,
+  );
 });

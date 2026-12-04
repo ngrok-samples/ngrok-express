@@ -11,7 +11,7 @@
   "bugs": {
     "url": "https://github.com/ngrok-samples/ngrok-express/issues"
   },
-  "type": "module",
+  "type": "commonjs",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {

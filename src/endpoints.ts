@@ -68,6 +68,10 @@ export function buildListener(session: Session, opts: EndpointOptions) {
   return builder;
 }
 
+export function forwardAddr(upstream: number | string): string {
+  return typeof upstream === "number" ? `http://localhost:${upstream}` : upstream;
+}
+
 // Everything checkable without a network round-trip, run before connecting.
 export function validateEndpoints(endpoints: EndpointOptions[]): void {
   for (const entry of endpoints) parseEndpointUrl(entry.url);

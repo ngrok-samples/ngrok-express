@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseEndpointUrl, validateUrlGroups } from "./endpoints.js";
+import { forwardAddr, parseEndpointUrl, validateUrlGroups } from "./endpoints.js";
+
+test("forwardAddr: number becomes a localhost address", () => {
+  assert.equal(forwardAddr(3000), "http://localhost:3000");
+});
+
+test("forwardAddr: string passed through unchanged", () => {
+  assert.equal(forwardAddr("https://localhost:8443"), "https://localhost:8443");
+});
 
 test("parseEndpointUrl: no url falls back to default", () => {
   assert.deepEqual(parseEndpointUrl(undefined), { kind: "default" });
