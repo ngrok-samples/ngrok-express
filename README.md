@@ -101,7 +101,7 @@ Both functions take the same options:
 | `url` | `string` | The public URL to request, such as `https://myapp.ngrok.app`. Include the scheme. Omit it to use your account's dev domain. |
 | `pooling` | `boolean` | Share one URL across several endpoints, with ngrok load-balancing traffic between them. Required when more than one endpoint uses the same URL. |
 | `trafficPolicy` | `string` | A [Traffic Policy](https://ngrok.com/docs/traffic-policy/) document, in YAML or JSON. Use it for authentication, IP restrictions, header changes, webhook verification, and more. |
-| `binding` | `"public" \| "internal" \| "kubernetes"` | Where the endpoint is reachable from. `internal` requires a `url` ending in `.internal`. |
+| `binding` | `"public" \| "internal" \| "kubernetes"` | Where the endpoint is reachable from. `internal` requires a `url` ending in `.internal` or `.ngrok.direct`. |
 | `verifyUpstreamTls` | `boolean` | Set `false` to accept a self-signed or otherwise untrusted certificate from an `https://` upstream. Verification is on by default. |
 | `appProtocol` | `"http1" \| "http2"` | The protocol ngrok uses to talk to your app. Set `"http2"` for an HTTP/2-only app, such as a gRPC server. HTTP endpoints only. |
 
