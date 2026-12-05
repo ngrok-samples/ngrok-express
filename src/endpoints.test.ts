@@ -1,6 +1,36 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { forwardAddr, parseEndpointUrl, validateUrlGroups } from "./endpoints.js";
+import { buildListener, forwardAddr, parseEndpointUrl, validateEndpoints, validateUrlGroups } from "./endpoints.js";
+
+// A session whose endpoint builders record each method call.
+function recordingSession() {
+  const calls: unknown[][] = [];
+  const builder: unknown = new Proxy(
+    {},
+    { get: (_, name) => (...args: unknown[]) => { calls.push([name, ...args]); return builder; } },
+  );
+  const endpoint = (kind: string) => () => { calls.push([kind]); return builder; };
+  const session = { httpEndpoint: endpoint("http"), tlsEndpoint: endpoint("tls"), tcpEndpoint: endpoint("tcp") };
+  return { calls, session: session as never };
+}
+
+test("buildListener: verifyUpstreamTls and appProtocol reach the builder", () => {
+  const { calls, session } = recordingSession();
+  buildListener(session, { url: "https://a.ngrok.app", verifyUpstreamTls: false, appProtocol: "http2" });
+  assert.deepEqual(calls.slice(-2), [["verifyUpstreamTls", false], ["appProtocol", "http2"]]);
+});
+
+test("buildListener: verifyUpstreamTls works on a tcp endpoint", () => {
+  const { calls, session } = recordingSession();
+  buildListener(session, { url: "tcp://1.tcp.ngrok.io:12345", verifyUpstreamTls: false });
+  assert.deepEqual(calls.at(-1), ["verifyUpstreamTls", false]);
+});
+
+test("validateEndpoints: appProtocol on a tcp or tls url throws", () => {
+  assert.throws(() => validateEndpoints([{ url: "tcp://1.tcp.ngrok.io:12345", appProtocol: "http2" }]), /HTTP endpoints only|only applies to HTTP/);
+  assert.throws(() => validateEndpoints([{ url: "tls://a.ngrok.app", appProtocol: "http2" }]), /only applies to HTTP/);
+  assert.doesNotThrow(() => validateEndpoints([{ appProtocol: "http2" }]));
+});
 
 test("forwardAddr: number becomes a localhost address", () => {
   assert.equal(forwardAddr(3000), "http://localhost:3000");

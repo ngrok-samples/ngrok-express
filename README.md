@@ -56,7 +56,13 @@ app.listen(3000, async () => {
 });
 ```
 
-Resolves to `{ url, close() }`.
+Resolves to `{ url, closed, close() }`. `closed` is a promise that settles when the endpoint stops forwarding: with `undefined` after you call `close()`, or with the `Error` that stopped it, for example after reconnect attempts run out. It never rejects, so it's safe to ignore.
+
+```js
+tunnel.closed.then((err) => {
+  if (err) console.error(`tunnel stopped: ${err.message}`);
+});
+```
 
 ### `listen(app, options?)`
 
@@ -96,6 +102,8 @@ Both functions take the same options:
 | `pooling` | `boolean` | Share one URL across several endpoints, with ngrok load-balancing traffic between them. Required when more than one endpoint uses the same URL. |
 | `trafficPolicy` | `string` | A [Traffic Policy](https://ngrok.com/docs/traffic-policy/) document, in YAML or JSON. Use it for authentication, IP restrictions, header changes, webhook verification, and more. |
 | `binding` | `"public" \| "internal" \| "kubernetes"` | Where the endpoint is reachable from. `internal` requires a `url` ending in `.internal`. |
+| `verifyUpstreamTls` | `boolean` | Set `false` to accept a self-signed or otherwise untrusted certificate from an `https://` upstream. Verification is on by default. |
+| `appProtocol` | `"http1" \| "http2"` | The protocol ngrok uses to talk to your app. Set `"http2"` for an HTTP/2-only app, such as a gRPC server. HTTP endpoints only. |
 
 ### Session options
 
@@ -154,7 +162,13 @@ const tunnels = await listenMany([
 for (const endpoint of tunnels.endpoints) console.log(endpoint.url);
 ```
 
-Each entry takes the endpoint options above, plus `upstream` (for `forwardMany`) or `app` (for `listenMany`, an app or an unstarted server). Session options go in an optional second argument, since all the endpoints share one session. Both resolve to `{ endpoints, close() }`.
+Each entry takes the endpoint options above, plus `upstream` (for `forwardMany`) or `app` (for `listenMany`, an app or an unstarted server). Session options go in an optional second argument, since all the endpoints share one session.
+
+Both resolve to `{ endpoints, close() }`. Each entry in `endpoints` has what `forward()` or `listen()` would return, including its own `close()`, which takes just that endpoint offline. The shared `close()` closes everything that's still open. Once the last endpoint is closed, either way, the connection to ngrok closes too.
+
+```js
+await tunnels.endpoints[1].close(); // admin goes offline; api keeps serving
+```
 
 If two entries would share a URL without `pooling: true` on each, the call throws before connecting. ngrok accepts that setup without an error, but only one of the endpoints would receive traffic, and which one isn't predictable. Omitting `url` counts as sharing your dev domain.
 
@@ -162,7 +176,7 @@ Many setups don't need a second endpoint at all. To keep `/webhooks` public whil
 
 ## Shutting down
 
-Call `close()` on whatever `forward()`, `listen()`, or their `Many` versions returned. It closes the endpoints, and for `listen()` it also stops the server and removes the socket.
+Call `close()` on whatever `forward()`, `listen()`, or their `Many` versions returned, or on a single entry in `endpoints`. It closes the endpoints, and for `listen()` it also stops the server and removes the socket. Calling it more than once is harmless.
 
 Ctrl+C also works. For `listen()` tunnels, `@ngrok/express` closes everything before exiting. If your app registers its own `SIGINT` or `SIGTERM` handler, it leaves shutdown to you.
 

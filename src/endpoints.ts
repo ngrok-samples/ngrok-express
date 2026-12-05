@@ -14,7 +14,20 @@ export interface EndpointOptions {
   trafficPolicy?: string;
   // Kept separate from trafficPolicy: Traffic Policy has no equivalent setting.
   binding?: "public" | "internal" | "kubernetes";
+  // Set false to accept an untrusted (e.g. self-signed) certificate from an https:// upstream.
+  verifyUpstreamTls?: boolean;
+  // Protocol ngrok speaks to your app: "http2" for HTTP/2 upstreams such as gRPC. HTTP endpoints only.
+  appProtocol?: "http1" | "http2";
 }
+
+export const ENDPOINT_OPTION_KEYS = [
+  "url",
+  "pooling",
+  "trafficPolicy",
+  "binding",
+  "verifyUpstreamTls",
+  "appProtocol",
+] as const satisfies readonly (keyof EndpointOptions)[];
 
 export type ParsedEndpoint =
   | { kind: "default" }
@@ -65,6 +78,9 @@ export function buildListener(session: Session, opts: EndpointOptions) {
   if (opts.pooling) builder.poolingEnabled(true);
   if (opts.trafficPolicy) builder.trafficPolicy(opts.trafficPolicy);
   if (opts.binding) builder.binding(opts.binding);
+  if (opts.verifyUpstreamTls !== undefined) builder.verifyUpstreamTls(opts.verifyUpstreamTls);
+  // validateEndpoints already rejected appProtocol on a TLS or TCP url.
+  if (opts.appProtocol) (builder as ReturnType<Session["httpEndpoint"]>).appProtocol(opts.appProtocol);
   return builder;
 }
 
@@ -74,7 +90,12 @@ export function forwardAddr(upstream: number | string): string {
 
 // Everything checkable without a network round-trip, run before connecting.
 export function validateEndpoints(endpoints: EndpointOptions[]): void {
-  for (const entry of endpoints) parseEndpointUrl(entry.url);
+  for (const entry of endpoints) {
+    const parsed = parseEndpointUrl(entry.url);
+    if (entry.appProtocol && (parsed.kind === "tls" || parsed.kind === "tcp")) {
+      throw new Error(`appProtocol only applies to HTTP endpoints, not "${entry.url}".`);
+    }
+  }
   validateUrlGroups(endpoints);
 }
 

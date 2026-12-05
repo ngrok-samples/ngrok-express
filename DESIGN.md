@@ -309,8 +309,29 @@ reading its Rust source and testing live: `heartbeatInterval` and `heartbeatTole
 10-second interval, with `metadata`, `clientInfo`, and `reconnectBackoff` all accepted by the
 session.
 
-Still deliberately left out: listener introspection (`id()`, `metadata()`), logging, and a signal
-for when a tunnel stops (blocked on the SDK itself; see AGENT-1475).
+**A second review pass added three more, all verified live:**
+
+* **`verifyUpstreamTls` and `appProtocol` endpoint options.** Accepting `https://` upstreams (fix 2)
+  made these matter. With the default, a self-signed HTTPS app got a `502` ("invalid peer
+  certificate"); with `verifyUpstreamTls: false`, a `200`, which settles that `false` means skip
+  verification (the SDK's doc comment is ambiguous). An HTTP/2-only app got `503 ERR_NGROK_3004` by
+  default and a `200` over HTTP/2 with `appProtocol: "http2"`. `appProtocol` is HTTP-only in the SDK,
+  so it's rejected up front on a `tls://` or `tcp://` url. A compile-time check keeps the list used to
+  split single-call options into endpoint and session options in sync with `EndpointOptions`.
+* **A `closed` promise on `forward()` endpoints,** from the SDK's `listener.join()`. It resolves with
+  the stopping `Error` rather than rejecting, so an unobserved one can't crash the process with an
+  unhandled rejection. `listen()` endpoints don't get one: listeners made by `listen(false)` aren't
+  joinable in the SDK (`forwarder: None`), and it only `console.error`s when their forwarding fails,
+  so this half is blocked on the SDK (AGENT-1475). Verified: unsettled while running, `undefined`
+  after `close()`, and the process still exits.
+* **A `close()` per endpoint in `forwardMany`/`listenMany`,** matching the SDK, where each listener
+  closes on its own. Closing is idempotent, the group `close()` skips what's already closed, and the
+  session closes with the last endpoint so an empty session can't hold the process open. Verified:
+  closing one of two endpoints took it offline (`ERR_NGROK_3200`) while the other kept serving,
+  closing the last let the process exit, and Ctrl+C after a partial close exited with code 130.
+
+Still deliberately left out: adding endpoints to an existing session later, listener introspection
+(`id()`, `metadata()`), listener labels (`metadata`, `forwardsTo`), and logging.
 
 ## Config surface — same conclusions, not re-derived a fourth time
 
