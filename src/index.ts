@@ -2,15 +2,10 @@ import http from "node:http";
 import ngrok from "@ngrok/ngrok";
 import type { Listener, Session } from "@ngrok/ngrok";
 import { buildListener, forwardAddr, validateEndpoints, type EndpointOptions } from "./endpoints.js";
+import { applySessionOptions, type SessionOptions } from "./session.js";
 
 export type { EndpointOptions } from "./endpoints.js";
-
-const packageVersion: string = require("../package.json").version;
-
-export interface SessionOptions {
-  // Defaults to the NGROK_AUTHTOKEN environment variable, read at call time.
-  authtoken?: string;
-}
+export type { SessionOptions } from "./session.js";
 
 // A local port (forwarded to as http://localhost:<port>), or any address the
 // SDK accepts, e.g. "https://localhost:8443", "192.168.1.5:3000", or a Unix socket path.
@@ -60,8 +55,8 @@ export async function forward(
   upstream: Upstream,
   options: EndpointOptions & SessionOptions = {},
 ): Promise<ForwardTunnel> {
-  const { authtoken, ...endpoint } = options;
-  const tunnels = await forwardMany([{ ...endpoint, upstream }], { authtoken });
+  const [endpoint, session] = splitOptions(options);
+  const tunnels = await forwardMany([{ ...endpoint, upstream }], session);
   return { url: tunnels.endpoints[0].url, close: tunnels.close };
 }
 
@@ -69,8 +64,8 @@ export async function forward(
 // If ngrok can't connect, the app never starts: use forward() if it should
 // keep running locally regardless.
 export async function listen(app: AppOrServer, options: EndpointOptions & SessionOptions = {}): Promise<ListenTunnel> {
-  const { authtoken, ...endpoint } = options;
-  const tunnels = await listenMany([{ ...endpoint, app }], { authtoken });
+  const [endpoint, session] = splitOptions(options);
+  const tunnels = await listenMany([{ ...endpoint, app }], session);
   const [first] = tunnels.endpoints;
   return { url: first.url, boundTo: first.boundTo, server: first.server, close: tunnels.close };
 }
@@ -148,6 +143,11 @@ export async function listenMany(
   }
 }
 
+function splitOptions(options: EndpointOptions & SessionOptions): [EndpointOptions, SessionOptions] {
+  const { url, pooling, trafficPolicy, binding, ...session } = options;
+  return [{ url, pooling, trafficPolicy, binding }, session];
+}
+
 // ngrok.listen() binds the server itself, so it can't take one that's already
 // listening (or the same one twice). Catch that before connecting.
 function validateServers(endpoints: ListenEndpoint[]): void {
@@ -169,11 +169,10 @@ function validateServers(endpoints: ListenEndpoint[]): void {
 // another call then fails loudly (ERR_NGROK_334) instead of colliding silently.
 async function openSession(options: SessionOptions, hint: string): Promise<Session> {
   const builder = new ngrok.SessionBuilder();
-  if (options.authtoken) builder.authtoken(options.authtoken);
-  else builder.authtokenFromEnv();
+  applySessionOptions(builder, options);
 
   try {
-    return await builder.clientInfo("ngrok-express", packageVersion).connect();
+    return await builder.connect();
   } catch (err) {
     const wrapped = new Error(`ngrok failed to connect: ${(err as Error).message}\n${hint}`, { cause: err });
     // Keep the SDK's ngrok error code (e.g. ERR_NGROK_105) where callers already look for it.

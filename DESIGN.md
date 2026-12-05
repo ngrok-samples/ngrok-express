@@ -299,9 +299,18 @@ regressions, all fixed before publishing and verified live through an `npm pack`
 4. **An `authtoken` option.** It falls back to `NGROK_AUTHTOKEN`. It's a session option, so the
    `*Many` forms take it in a second argument. Verified: connecting with the env var unset.
 
-Still deliberately left out: the SDK's other session options (custom CAs, `serverAddr`, heartbeat
-and reconnect tuning, disconnect callbacks), listener introspection (`id()`, `metadata()`), logging,
-and a signal for when a tunnel stops (blocked on the SDK itself; see AGENT-1475).
+**Session options, on par with `SessionBuilder`.** Added afterward: every `SessionBuilder` method
+has a matching option with the same name (`reconnectBackoff`'s two arguments become
+`{ initialMs, maxMs }`), applied before connecting so the SDK's own validation rejects a bad value
+as a config error rather than a connect failure. Two things the SDK's typings don't say, found by
+reading its Rust source and testing live: `heartbeatInterval` and `heartbeatTolerance` are in
+**seconds** (while `reconnectBackoff` is in milliseconds), and the ngrok service rejects a
+`heartbeatInterval` under 10 seconds with `ERR_NGROK_111`. Verified live: heartbeats at a
+10-second interval, with `metadata`, `clientInfo`, and `reconnectBackoff` all accepted by the
+session.
+
+Still deliberately left out: listener introspection (`id()`, `metadata()`), logging, and a signal
+for when a tunnel stops (blocked on the SDK itself; see AGENT-1475).
 
 ## Config surface — same conclusions, not re-derived a fourth time
 

@@ -96,7 +96,36 @@ Both functions take the same options:
 | `pooling` | `boolean` | Share one URL across several endpoints, with ngrok load-balancing traffic between them. Required when more than one endpoint uses the same URL. |
 | `trafficPolicy` | `string` | A [Traffic Policy](https://ngrok.com/docs/traffic-policy/) document, in YAML or JSON. Use it for authentication, IP restrictions, header changes, webhook verification, and more. |
 | `binding` | `"public" \| "internal" \| "kubernetes"` | Where the endpoint is reachable from. `internal` requires a `url` ending in `.internal`. |
+
+### Session options
+
+These configure the connection to ngrok rather than an endpoint. Pass them in the same options object as above, or for `forwardMany()`/`listenMany()`, in an optional second argument: `listenMany([...], { authtoken })`. They mirror the SDK's [`SessionBuilder`](https://ngrok.github.io/ngrok-javascript/classes/SessionBuilder.html) methods, with the same names.
+
+| Option | Type | Description |
+|---|---|---|
 | `authtoken` | `string` | Your ngrok authtoken. Defaults to the `NGROK_AUTHTOKEN` environment variable. |
+| `metadata` | `string` | An opaque string shown in the dashboard and the Agents API. JSON works well. |
+| `clientInfo` | `{ type, version, comments? }` | Identify your app to ngrok. It's added ahead of this library's own `ngrok-express` entry. |
+| `heartbeatInterval` | `number` | Seconds between heartbeats. ngrok requires at least 10. |
+| `heartbeatTolerance` | `number` | Seconds to wait for a heartbeat reply before reconnecting. |
+| `reconnectBackoff` | `{ initialMs, maxMs }` | Milliseconds to wait between reconnect attempts, doubling from `initialMs` up to `maxMs`. Defaults to 50 and 30000. |
+| `reconnectJitter` | `boolean` | Randomize each reconnect wait. On by default. |
+| `reconnectMaxAttempts` | `number` | Stop reconnecting after this many failed attempts in one outage. By default it never stops. |
+| `serverAddr` | `string` | Address of a custom agent ingress. |
+| `rootCas` | `string` | `"trusted"` (the default), `"host"` to use your OS's certificates, or a path to a PEM file. |
+| `caCert` | `Uint8Array` | A CA certificate, for connecting through a proxy that inspects TLS. |
+| `handleDisconnection` | `(addr, error) => boolean` | Called before each reconnect attempt. Return `false` to stop reconnecting. |
+| `handleHeartbeat` | `(latency) => void` | Called with the latency in milliseconds each time a heartbeat reply arrives. |
+| `handleStopCommand`, `handleRestartCommand`, `handleUpdateCommand` | functions | Called when the ngrok dashboard or API asks this session to stop, restart, or update. |
+
+For example, to name the session and watch its latency:
+
+```js
+await forward(3000, {
+  metadata: JSON.stringify({ app: "billing-api" }),
+  handleHeartbeat: (latency) => console.log(`ngrok latency: ${latency}ms`),
+});
+```
 
 For example, to require a username and password:
 
@@ -125,7 +154,7 @@ const tunnels = await listenMany([
 for (const endpoint of tunnels.endpoints) console.log(endpoint.url);
 ```
 
-Each entry takes the same options as above (except `authtoken`), plus `upstream` (for `forwardMany`) or `app` (for `listenMany`, an app or an unstarted server). Pass `authtoken` in an optional second argument: `listenMany([...], { authtoken })`. Both resolve to `{ endpoints, close() }`.
+Each entry takes the endpoint options above, plus `upstream` (for `forwardMany`) or `app` (for `listenMany`, an app or an unstarted server). Session options go in an optional second argument, since all the endpoints share one session. Both resolve to `{ endpoints, close() }`.
 
 If two entries would share a URL without `pooling: true` on each, the call throws before connecting. ngrok accepts that setup without an error, but only one of the endpoints would receive traffic, and which one isn't predictable. Omitting `url` counts as sharing your dev domain.
 

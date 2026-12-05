@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { test } from "node:test";
-import { forwardMany, listen, listenMany } from "./index.js";
+import { forward, forwardMany, listen, listenMany } from "./index.js";
 
 const handler = () => {};
 
@@ -17,6 +17,14 @@ test("listenMany: rejects a same-url collision before connecting", async () => {
 
 test("forwardMany: rejects a url with no scheme before connecting", async () => {
   await assert.rejects(forwardMany([{ upstream: 3000, url: "app.ngrok.app" }]), /must include a scheme/);
+});
+
+test("forward: an invalid session option fails before connecting, not as a connect error", async () => {
+  await assert.rejects(forward(3000, { reconnectMaxAttempts: 0 }), (err: Error) => {
+    assert.match(err.message, /attempts/);
+    assert.doesNotMatch(err.message, /failed to connect/);
+    return true;
+  });
 });
 
 test("listen: rejects a server that's already listening before connecting", async () => {
