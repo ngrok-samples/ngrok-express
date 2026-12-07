@@ -431,9 +431,11 @@ have, and a tested way to act on it. So:
 * `listen()` and `forward()` never touch headers or app settings. The `trustProxy`,
   `ngrokForwardedHeaders`, and `server` options are gone.
 * `ngrokForwardedHeaders` stays as an exported, opt-in middleware.
-* The README explains why `req.protocol` says `http`, why `trust proxy` alone is unsafe behind
-  ngrok, the two lines that fix both (`true` for `listen()`, `"loopback"` for `forward()`), and
-  when to skip the middleware (a proxy in front, a `Host` rewrite, reading the raw chain).
+* A README section explained why `req.protocol` says `http`, why `trust proxy` alone is unsafe
+  behind ngrok, the two lines that fix both (`true` for `listen()`, `"loopback"` for `forward()`),
+  and when to skip the middleware (a proxy in front, a `Host` rewrite, reading the raw chain). It's
+  been pulled from the README for now, pending a recommendation from a frontend engineer on how
+  (and whether) to present it. `ngrokForwardedHeaders` is still exported, just undocumented.
 * Live tests check that `listen()` leaves the app's setting and headers alone, and that the
   documented setups for both modes resist spoofed headers.
 
