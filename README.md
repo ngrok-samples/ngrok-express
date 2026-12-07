@@ -122,8 +122,6 @@ on_http_request:
 });
 ```
 
-`listen()` also takes `trustProxy` (off by default) and `ngrokForwardedHeaders` (on by default), and `forward()` takes `server`; see [The visitor's IP and `https`](#the-visitors-ip-and-https).
-
 A misspelled option is an error rather than being silently ignored, including in plain JavaScript.
 
 ### Session options
@@ -160,33 +158,27 @@ await forward(3000, {
 
 Requests reach your app through ngrok, so by default Express thinks every request came from your own machine over plain `http`. ngrok sends the real details in `X-Forwarded-*` headers, but Express ignores them unless its `trust proxy` setting says to trust them. Without it, `req.protocol` is `"http"` even on your `https://` URL, which breaks links you build from it (an OAuth redirect URI, for example), and `req.ip` isn't the visitor's.
 
-Turning on `trust proxy` alone isn't safe, though, because visitors can send these headers too. ngrok adds its own values to `X-Forwarded-For` and `X-Forwarded-Proto` after any the visitor sent, and passes a visitor's `X-Forwarded-Host` through untouched. Express reads the visitor's values, so a request with `X-Forwarded-Host: evil.example` sets `req.hostname` to `evil.example`, which is enough to point a password-reset link at someone else's site. `ngrokForwardedHeaders` fixes that by keeping only ngrok's values and removing `X-Forwarded-Host`, so Express falls back to `Host`, which ngrok routed the request on.
+Turning on `trust proxy` alone isn't safe, though, because visitors can send these headers too. ngrok adds its own values to `X-Forwarded-For` and `X-Forwarded-Proto` after any the visitor sent, and passes a visitor's `X-Forwarded-Host` through untouched. Express reads the visitor's values, so a request with `X-Forwarded-Host: evil.example` sets `req.hostname` to `evil.example`, which is enough to point a password-reset link at someone else's site.
 
-`@ngrok/express` never turns on `trust proxy` unless you ask, but it makes turning it on safe:
+`@ngrok/express` doesn't change your headers or your app's settings. If you need the real values, add two lines, and add the middleware before your other middleware and routes:
 
-- **With `listen()`, the headers are always cleaned**, so whenever you turn on `trust proxy`, the visitor can't fake anything. Turn it on either way:
+```js
+import { ngrokForwardedHeaders } from "@ngrok/express";
 
-  ```js
-  app.set("trust proxy", true);           // yourself, or
-  await listen(app, { trustProxy: true }); // let listen() set it
-  ```
+app.set("trust proxy", true); // with listen(); use "loopback" with forward()
+app.use(ngrokForwardedHeaders);
+```
 
-  Use `true`, not `"loopback"` as Express's docs suggest for local proxies: connections through `listen()`'s socket have no IP address, so `"loopback"` never matches and quietly does nothing.
+`ngrokForwardedHeaders` keeps only the values ngrok added and removes `X-Forwarded-Host`, so Express falls back to `Host`, which ngrok routed the request on. Which `trust proxy` value to use depends on how your app is reached:
 
-- **With `forward()`, pass your server** so the headers get cleaned, then trust only your own machine, which is where ngrok connects from:
+- **With `listen()`, use `true`.** `"loopback"`, which Express's docs suggest for local proxies, quietly does nothing there: connections through `listen()`'s socket have no IP address to match.
+- **With `forward()`, use `"loopback"`**, so only connections from your own machine, where ngrok connects from, are trusted. Don't use `true`: your app's port is usually reachable from your network, and `true` would let anyone there send headers Express trusts.
 
-  ```js
-  app.set("trust proxy", "loopback");
-  const server = app.listen(3000, async () => {
-    const tunnel = await forward(3000, { server });
-  });
-  ```
+Both setups were tested against real ngrok with spoofed headers. The middleware does throw away some information, so skip it in these cases:
 
-  Don't use `true` here: your app's port is usually reachable from your network, and `true` would let anyone there send headers Express trusts. If you can't pass the server, add `app.use(ngrokForwardedHeaders)` before your other middleware and routes instead; it does the same thing.
-
-These setups were tested against real ngrok with spoofed headers.
-
-**If another proxy sits in front of ngrok**, such as a CDN or load balancer, `req.ip` will be that proxy's address, not the visitor's. Telling a real proxy's header apart from a visitor faking one isn't possible from ngrok's side, so the cleanup discards both. In that setup, pass `ngrokForwardedHeaders: false` to `listen()` (or skip the `server` option with `forward()`) and configure Express's `trust proxy` for your own chain of proxies.
+- **Another proxy sits in front of ngrok**, such as a CDN or load balancer. Its `X-Forwarded-For` entry looks the same as a visitor's fake one, so the middleware drops it and `req.ip` becomes that proxy's address. Configure `trust proxy` for your own chain of proxies instead.
+- **A Traffic Policy rewrites `Host`.** ngrok then puts the original public hostname in `X-Forwarded-Host`, which the middleware removes, so `req.hostname` comes out as the rewritten value. Use your endpoint's URL from `forward()` or `listen()` instead of `req.hostname`.
+- **Your code reads the full `X-Forwarded-For` chain**, for logging, for example. It will only see ngrok's entry.
 
 ## Multiple endpoints
 
@@ -200,7 +192,7 @@ const tunnels = await listenMany([
 for (const endpoint of tunnels.endpoints) console.log(endpoint.url);
 ```
 
-Each entry takes the endpoint options above, plus `upstream` and optionally `server` (for `forwardMany`), or `app` (an app or an unstarted server) and optionally `trustProxy` and `ngrokForwardedHeaders` (for `listenMany`). Session options go in an optional second argument, since all the endpoints share one session.
+Each entry takes the endpoint options above, plus `upstream` (for `forwardMany`) or `app` (for `listenMany`, an app or an unstarted server). Session options go in an optional second argument, since all the endpoints share one session.
 
 Both resolve to `{ endpoints, close() }`. Each entry in `endpoints` has what `forward()` or `listen()` would return, including its own `close()`, which takes just that endpoint offline. The shared `close()` closes everything that's still open. Once the last endpoint is closed, either way, the connection to ngrok closes too.
 

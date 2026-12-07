@@ -340,8 +340,10 @@ Still deliberately left out: adding endpoints to an existing session later, list
 
 ## Express-specific: `trust proxy`
 
-Until this point almost nothing in the package was Express-specific: it accepts any request handler
-or `http.Server`. This is the one place it does something only an Express integration can.
+Almost nothing in the package is Express-specific: it accepts any request handler or
+`http.Server`. This section is about the one Express problem worth solving here, and records three
+rounds of decisions, the last of which is what shipped: **an opt-in middleware plus documentation,
+with no automatic behavior.**
 
 Measured live, through ngrok, in both modes (`req.protocol` / `req.ip`):
 
@@ -371,13 +373,14 @@ spoofed headers confirmed it was worse than suspected:
 So no `trust proxy` value alone is safe behind ngrok. Express takes the visitor-controlled first
 entry of `X-Forwarded-Proto` and `X-Forwarded-Host` regardless of hop count.
 
-**Decided instead:**
+**The fix for spoofing:** `ngrokForwardedHeaders` keeps only ngrok's values: the last entry of
+`X-Forwarded-For` and `X-Forwarded-Proto` (ngrok's, since it appends), and removes
+`X-Forwarded-Host`, so Express falls back to `Host`, which ngrok routed on. With that applied,
+trusting the proxy is safe. It's exported as Express-compatible middleware.
 
-* **`ngrokForwardedHeaders` keeps only ngrok's values:** the last entry of `X-Forwarded-For` and
-  `X-Forwarded-Proto` (ngrok's, since it appends), and removes `X-Forwarded-Host`, so Express falls
-  back to `Host`, which ngrok routed on. With that applied, trusting the proxy is safe. It's exported
-  as Express-compatible middleware.
-* **The cleanup is automatic in `listen()`; setting `trust proxy` is not.** An earlier version set
+**Second decision, later pulled back.** Applied automatically, with opt-outs:
+
+* **The cleanup was automatic in `listen()`; setting `trust proxy` was not.** An earlier version set
   `trust proxy` on the user's app by default. That changed app settings without being asked, which
   surprises people debugging `req.ip` later, and Express treats `trust proxy` as the app owner's
   decision. The cleanup, by contrast, only removes values a visitor could have faked, on requests
@@ -409,8 +412,33 @@ entry of `X-Forwarded-Proto` and `X-Forwarded-Host` regardless of hop count.
 `X-Forwarded-For` entry for the internal hop, `Host` stays the public hostname, and spoofing
 protection holds through the chain. A true cloud endpoint, which needs an API key, wasn't tested.
 With another proxy in front of ngrok, `req.ip` becomes that proxy's address, since a real proxy's
-`X-Forwarded-For` entry is indistinguishable from a visitor's spoofed one. That's documented, with
-`ngrokForwardedHeaders: false` as the way out.
+`X-Forwarded-For` entry is indistinguishable from a visitor's spoofed one.
+
+**Then a confirmed breakage.** When a Traffic Policy rewrites `Host` (the usual fix for dev servers
+that reject unfamiliar hosts), ngrok puts the original public hostname in `X-Forwarded-Host`. The
+cleanup deletes it, so with `trust proxy` on, `req.hostname` became the rewritten value
+(`localhost`) instead of the public one. Confirmed live: correct with the cleanup off, `localhost`
+with it on. Headers the policy added for other names came through untouched either way. The
+cleanup also changes what code reading the raw `X-Forwarded-For` chain sees, so the earlier claim
+that it "does nothing visible while `trust proxy` is off" was wrong.
+
+**Final decision: no automatic behavior.** Each round added surface (three options with rules about
+which combinations were allowed) and found another edge (proxies in front, `Host` rewrites, raw
+header readers), all resting on ngrok behavior that isn't documented. That's a lot for a v0 feature
+most Express-behind-ngrok setups never hit. What's worth keeping is the knowledge, which few people
+have, and a tested way to act on it. So:
+
+* `listen()` and `forward()` never touch headers or app settings. The `trustProxy`,
+  `ngrokForwardedHeaders`, and `server` options are gone.
+* `ngrokForwardedHeaders` stays as an exported, opt-in middleware.
+* The README explains why `req.protocol` says `http`, why `trust proxy` alone is unsafe behind
+  ngrok, the two lines that fix both (`true` for `listen()`, `"loopback"` for `forward()`), and
+  when to skip the middleware (a proxy in front, a `Host` rewrite, reading the raw chain).
+* Live tests check that `listen()` leaves the app's setting and headers alone, and that the
+  documented setups for both modes resist spoofed headers.
+
+The tradeoff accepted: someone who turns on `trust proxy` without reading the README is spoofable,
+exactly as with the raw SDK or any other ngrok setup today. The package doesn't make it worse.
 
 **Where the append behavior comes from.** The `X-Forwarded-*` headers are added by ngrok's cloud
 edge, not the SDK (the Rust `ngrok` crate doesn't touch them) or the agent. ngrok's request-headers
@@ -418,8 +446,9 @@ docs say these headers are added by default but not how existing values are trea
 cleanup's assumption, that ngrok appends to `X-Forwarded-For` and `X-Forwarded-Proto`, rests on
 observed behavior. The live spoofing tests are the guard against it changing.
 
-ngrok passing a visitor's `X-Forwarded-Host` through, and adding its own only when there isn't one,
-is worth raising with the ngrok team: it makes the header unusable for anything behind ngrok.
+The root cause is ngrok passing a visitor's `X-Forwarded-Host` through and adding its own only when
+there isn't one, which makes the header unusable for anything behind ngrok. Fixed at the edge, it
+would protect every ngrok user, not just this package's, so it should be raised with the ngrok team.
 
 ## Pre-review pass
 

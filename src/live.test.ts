@@ -63,21 +63,19 @@ describe("live", { skip, timeout: 60_000 }, () => {
     await tunnels.close();
   });
 
-  test("listen(): leaves trust proxy alone by default, and sets it with trustProxy: true", async () => {
-    for (const [options, expected] of [
-      [{}, "http false"],
-      [{ trustProxy: true }, "https true"],
-    ] as const) {
-      const app = express();
-      app.get("/", (req, res) => res.send(`${req.protocol} ${app.get("trust proxy")}`));
-      const tunnel = await listen(app, { pooling: true, ...options });
-      assert.equal((await get(tunnel.url)).body, expected);
-      await tunnel.close();
-    }
+  test("listen(): leaves the app's trust proxy setting and headers alone", async () => {
+    const app = express();
+    app.get("/", (req, res) => res.send(`${req.protocol} ${app.get("trust proxy")} ${req.get("x-forwarded-for")}`));
+    const tunnel = await listen(app, { pooling: true });
+    const { body } = await get(tunnel.url);
+    const spoofedRes = await fetch(tunnel.url, { headers: { "ngrok-skip-browser-warning": "1", "X-Forwarded-For": "6.6.6.6" } });
+    await tunnel.close();
+    assert.match(body, /^http false /);
+    // The visitor's own entry is still there: nothing rewrote the header.
+    assert.match(await spoofedRes.text(), /6\.6\.6\.6, /);
   });
 
-  // The natural path (a user setting trust proxy themselves after seeing
-  // "http") and the opt-in option must both be safe against spoofed headers.
+  // The README's documented setups must be safe against spoofed headers.
   const spoofed = {
     "ngrok-skip-browser-warning": "1",
     "X-Forwarded-For": "6.6.6.6",
@@ -94,32 +92,15 @@ describe("live", { skip, timeout: 60_000 }, () => {
     assert.equal(seen.hostname, new URL(url).hostname);
   }
 
-  for (const [label, setup] of [
-    ["the app sets trust proxy itself", { trustOnApp: true, options: {} }],
-    ["trustProxy: true", { trustOnApp: false, options: { trustProxy: true } }],
-  ] as const) {
-    test(`listen(): a visitor can't fake req.ip, req.protocol, or req.hostname (${label})`, async () => {
-      const app = express().get("/", whatExpressSees);
-      if (setup.trustOnApp) app.set("trust proxy", true);
-      const tunnel = await listen(app, { pooling: true, ...setup.options });
-      const seen = (await (await fetch(tunnel.url, { headers: spoofed })).json()) as Seen;
-      await tunnel.close();
-      assertNotSpoofed(seen, tunnel.url);
-    });
-  }
-
-  test("forward(): with the server option, a visitor can't fake req.ip, req.protocol, or req.hostname", async () => {
-    const app = express().set("trust proxy", "loopback").get("/", whatExpressSees);
-    const server = app.listen(0);
-    const { port } = server.address() as { port: number };
-    const tunnel = await forward(port, { pooling: true, server });
+  test("listen(): with the documented setup, a visitor can't fake req.ip, req.protocol, or req.hostname", async () => {
+    const app = express().set("trust proxy", true).use(ngrokForwardedHeaders).get("/", whatExpressSees);
+    const tunnel = await listen(app, { pooling: true });
     const seen = (await (await fetch(tunnel.url, { headers: spoofed })).json()) as Seen;
     await tunnel.close();
-    server.close();
     assertNotSpoofed(seen, tunnel.url);
   });
 
-  test("forward(): with the middleware instead, a visitor can't fake req.ip, req.protocol, or req.hostname", async () => {
+  test("forward(): with the documented setup, a visitor can't fake req.ip, req.protocol, or req.hostname", async () => {
     const app = express().set("trust proxy", "loopback").use(ngrokForwardedHeaders).get("/", whatExpressSees);
     const server = app.listen(0);
     const { port } = server.address() as { port: number };
