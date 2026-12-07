@@ -4,19 +4,16 @@ export interface ExpressApp {
 }
 
 /**
- * Returns `app` if it's an Express app whose `trust proxy` is still the
- * default (`false`), otherwise `undefined`. Express can't tell "never set"
- * from "set to false", so an explicit `false` counts as the default; the
- * `trustProxy: false` option is the way to opt out.
+ * Returns `app` as an Express app if it looks like one: a function with
+ * `get`, `set`, and a `settings` object. Detecting by shape means nothing here
+ * imports Express at runtime, and it works for Express 4 and 5.
  */
-export function untrustedExpressApp(app: unknown): ExpressApp | undefined {
+export function asExpressApp(app: unknown): ExpressApp | undefined {
   const candidate = app as Partial<ExpressApp> & { settings?: unknown };
   const isExpress =
     typeof app === "function" &&
     typeof candidate.get === "function" &&
     typeof candidate.set === "function" &&
     typeof candidate.settings === "object";
-  if (!isExpress) return undefined;
-  const expressApp = candidate as ExpressApp;
-  return expressApp.get("trust proxy") === false ? expressApp : undefined;
+  return isExpress ? (candidate as ExpressApp) : undefined;
 }

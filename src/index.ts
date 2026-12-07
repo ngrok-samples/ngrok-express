@@ -10,7 +10,7 @@ import {
   validateEndpoints,
   type EndpointOptions,
 } from "./endpoints.js";
-import { untrustedExpressApp } from "./express-app.js";
+import { asExpressApp } from "./express-app.js";
 import { ngrokForwardedHeaders } from "./forwarded-headers.js";
 import { applySessionOptions, SESSION_OPTION_KEYS, type SessionOptions } from "./session.js";
 
@@ -28,17 +28,34 @@ export type Upstream = number | string;
 /** An Express app (or any request handler), or an `http.Server` you've created but not started. */
 export type AppOrServer = http.RequestListener | http.Server;
 
-export interface ForwardEndpoint extends EndpointOptions {
+export interface ForwardOptions {
+  /**
+   * The `http.Server` running your app. When given, `forward()` applies
+   * `ngrokForwardedHeaders` to its requests while the tunnel is open, so
+   * turning on Express's `trust proxy` (as `"loopback"`) is safe. Same effect
+   * as `app.use(ngrokForwardedHeaders)`.
+   */
+  server?: http.Server;
+}
+
+export interface ForwardEndpoint extends EndpointOptions, ForwardOptions {
   upstream: Upstream;
 }
 
 export interface ListenOptions {
   /**
-   * On by default. `listen()` keeps only the `X-Forwarded-*` values ngrok
-   * added (see `ngrokForwardedHeaders`), and if `app` is an Express app whose
-   * `trust proxy` isn't set, sets it, so `req.ip`, `req.protocol`, and
-   * `req.hostname` reflect the real visitor and can't be faked by them. Set
-   * `false` to leave both the headers and the app's settings alone.
+   * Keep only the `X-Forwarded-*` values ngrok added, on every request (see
+   * `ngrokForwardedHeaders`), so a visitor can't fake `req.ip`,
+   * `req.protocol`, or `req.hostname` once `trust proxy` is on. On by
+   * default. Turn it off only if another proxy sits in front of ngrok and you
+   * configure Express's trust for it yourself.
+   */
+  ngrokForwardedHeaders?: boolean;
+  /**
+   * Set your Express app's `trust proxy` for you, so `req.ip`,
+   * `req.protocol`, and `req.hostname` reflect the visitor. Off by default;
+   * the alternative is `app.set("trust proxy", true)` yourself. Requires an
+   * Express app (not an `http.Server`) and `ngrokForwardedHeaders` left on.
    */
   trustProxy?: boolean;
 }
@@ -90,9 +107,10 @@ export interface ListenTunnels {
   close(): Promise<void>;
 }
 
-const UPSTREAM_KEY = { upstream: true };
-const LISTEN_KEYS = { app: true, trustProxy: true };
-const TRUST_PROXY_KEY = { trustProxy: true };
+const FORWARD_OPTION_KEYS = { server: true };
+const FORWARD_ENTRY_KEYS = { upstream: true, server: true };
+const LISTEN_OPTION_KEYS = { ngrokForwardedHeaders: true, trustProxy: true };
+const LISTEN_ENTRY_KEYS = { app: true, ngrokForwardedHeaders: true, trustProxy: true };
 
 /**
  * Put an app you've already started online, such as one started with
@@ -101,11 +119,12 @@ const TRUST_PROXY_KEY = { trustProxy: true };
  */
 export async function forward(
   upstream: Upstream,
-  options: EndpointOptions & SessionOptions = {},
+  options: EndpointOptions & SessionOptions & ForwardOptions = {},
 ): Promise<ForwardTunnel> {
-  assertKnownKeys(options, [ENDPOINT_OPTION_KEYS, SESSION_OPTION_KEYS], "forward()");
-  const [endpoint, session] = splitOptions(options);
-  const tunnels = await forwardMany([{ ...endpoint, upstream }], session);
+  assertKnownKeys(options, [ENDPOINT_OPTION_KEYS, SESSION_OPTION_KEYS, FORWARD_OPTION_KEYS], "forward()");
+  const { server, ...rest } = options;
+  const [endpoint, session] = splitOptions(rest);
+  const tunnels = await forwardMany([{ ...endpoint, upstream, server }], session);
   const [first] = tunnels.endpoints;
   return { url: first.url, closed: first.closed, close: tunnels.close };
 }
@@ -119,10 +138,10 @@ export async function listen(
   app: AppOrServer,
   options: EndpointOptions & SessionOptions & ListenOptions = {},
 ): Promise<ListenTunnel> {
-  assertKnownKeys(options, [ENDPOINT_OPTION_KEYS, SESSION_OPTION_KEYS, TRUST_PROXY_KEY], "listen()");
-  const { trustProxy, ...rest } = options;
+  assertKnownKeys(options, [ENDPOINT_OPTION_KEYS, SESSION_OPTION_KEYS, LISTEN_OPTION_KEYS], "listen()");
+  const { ngrokForwardedHeaders, trustProxy, ...rest } = options;
   const [endpoint, session] = splitOptions(rest);
-  const tunnels = await listenMany([{ ...endpoint, app, trustProxy }], session);
+  const tunnels = await listenMany([{ ...endpoint, app, ngrokForwardedHeaders, trustProxy }], session);
   const [first] = tunnels.endpoints;
   return { url: first.url, boundTo: first.boundTo, server: first.server, close: tunnels.close };
 }
@@ -132,7 +151,7 @@ export async function forwardMany(
   endpoints: ForwardEndpoint[],
   sessionOptions: SessionOptions = {},
 ): Promise<ForwardTunnels> {
-  for (const entry of endpoints) assertKnownKeys(entry, [ENDPOINT_OPTION_KEYS, UPSTREAM_KEY], "forwardMany() endpoint");
+  for (const entry of endpoints) assertKnownKeys(entry, [ENDPOINT_OPTION_KEYS, FORWARD_ENTRY_KEYS], "forwardMany() endpoint");
   assertKnownKeys(sessionOptions, [SESSION_OPTION_KEYS], "session");
   validateEndpoints(endpoints);
   const targets = endpoints.map((e) => forwardAddr(e.upstream)).join(", ");
@@ -142,22 +161,33 @@ export async function forwardMany(
   );
 
   const listeners: Listener[] = [];
+  // Removes the header cleanup from each endpoint's server, if one was passed.
+  const detach: (() => void)[] = [];
   const opened = [];
   try {
     for (const entry of endpoints) {
+      // Attached before the tunnel opens, so no request through it arrives without it.
+      detach.push(entry.server ? onEveryRequest(entry.server, (req) => ngrokForwardedHeaders(req)) : () => {});
       const listener = await buildListener(session, entry).listenAndForward(forwardAddr(entry.upstream));
       listeners.push(listener);
       opened.push({ url: requireUrl(listener.url()), upstream: entry.upstream });
     }
   } catch (err) {
     await Promise.allSettled(listeners.map((l) => l.close()));
+    for (const remove of detach) remove();
     await ignoreErrors(session.close());
     throw err;
   }
 
   const { closeOne, closeAll } = closeTracker(
     listeners.length,
-    (i) => listeners[i].close(),
+    async (i) => {
+      try {
+        await listeners[i].close();
+      } finally {
+        detach[i]();
+      }
+    },
     () => session.close(),
   );
   return {
@@ -180,10 +210,10 @@ export async function listenMany(
   endpoints: ListenEndpoint[],
   sessionOptions: SessionOptions = {},
 ): Promise<ListenTunnels> {
-  for (const entry of endpoints) assertKnownKeys(entry, [ENDPOINT_OPTION_KEYS, LISTEN_KEYS], "listenMany() endpoint");
+  for (const entry of endpoints) assertKnownKeys(entry, [ENDPOINT_OPTION_KEYS, LISTEN_ENTRY_KEYS], "listenMany() endpoint");
   assertKnownKeys(sessionOptions, [SESSION_OPTION_KEYS], "session");
   validateEndpoints(endpoints);
-  validateServers(endpoints);
+  validateListenEntries(endpoints);
   const session = await openSession(
     sessionOptions,
     "The app was never started. Use forward() instead if it should keep running locally when ngrok can't connect.",
@@ -205,16 +235,18 @@ export async function listenMany(
       undo.push(server.untrack);
 
       // Every request here arrives through ngrok, so keeping only ngrok's
-      // X-Forwarded-* values is always correct, and makes trusting them safe.
-      // Done before binding, so no request arrives without it.
-      let expressApp;
-      if (entry.trustProxy !== false) {
+      // X-Forwarded-* values is always correct, and makes trusting them safe
+      // however the app later turns trust proxy on. Done before binding, so no
+      // request arrives without it.
+      if (entry.ngrokForwardedHeaders !== false) {
         undo.push(onEveryRequest(server.server, (req) => ngrokForwardedHeaders(req)));
-        expressApp = untrustedExpressApp(entry.app);
       }
+      // validateListenEntries guaranteed an Express app when trustProxy is set.
+      const expressApp = entry.trustProxy ? asExpressApp(entry.app) : undefined;
       if (expressApp) {
+        const previous = expressApp.get("trust proxy");
         expressApp.set("trust proxy", true);
-        undo.push(() => expressApp.set("trust proxy", false));
+        undo.push(() => expressApp.set("trust proxy", previous));
       }
 
       // Typed as returning a Listener, but it's async and resolves once the
@@ -274,11 +306,23 @@ function splitOptions(options: EndpointOptions & SessionOptions): [EndpointOptio
   return [endpoint as EndpointOptions, session as SessionOptions];
 }
 
-// ngrok.listen() binds the server itself, so it can't take one that's already
-// listening (or the same one twice). Catch that before connecting.
-function validateServers(endpoints: ListenEndpoint[]): void {
+// Checked before connecting. ngrok.listen() binds the server itself, so it
+// can't take one that's already listening, or the same one twice.
+function validateListenEntries(endpoints: ListenEndpoint[]): void {
   const seen = new Set<http.Server>();
-  endpoints.forEach(({ app }, i) => {
+  endpoints.forEach(({ app, trustProxy, ngrokForwardedHeaders: cleanHeaders }, i) => {
+    if (trustProxy && !asExpressApp(app)) {
+      throw new Error(
+        `trustProxy at index ${i} needs an Express app, not a server. ` +
+          'Set app.set("trust proxy", true) on the app yourself instead.',
+      );
+    }
+    if (trustProxy && cleanHeaders === false) {
+      throw new Error(
+        `trustProxy at index ${i} needs ngrokForwardedHeaders left on: without it, ` +
+          "visitors could fake req.ip, req.protocol, and req.hostname.",
+      );
+    }
     if (typeof app === "function") return;
     if (app.listening) {
       throw new Error(

@@ -35,6 +35,18 @@ test("a misspelled option is rejected before connecting, not silently ignored", 
   await assert.rejects(listenMany([{ app: handler }], typo), /Unknown session option "trafficPolciy"/);
 });
 
+test("listen: trustProxy needs an Express app, not a server", async () => {
+  await assert.rejects(listen(http.createServer(handler), { trustProxy: true }), /needs an Express app/);
+});
+
+test("listen: trustProxy can't be combined with ngrokForwardedHeaders: false", async () => {
+  const expressLike = Object.assign(() => {}, { get: () => false, set: () => {}, settings: {} });
+  await assert.rejects(
+    listen(expressLike, { trustProxy: true, ngrokForwardedHeaders: false }),
+    /needs ngrokForwardedHeaders left on/,
+  );
+});
+
 test("listen: rejects a server that's already listening before connecting", async () => {
   const server = http.createServer(handler);
   await new Promise<void>((resolve) => server.listen(0, resolve));

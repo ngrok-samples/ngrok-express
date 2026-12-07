@@ -377,19 +377,46 @@ entry of `X-Forwarded-Proto` and `X-Forwarded-Host` regardless of hop count.
   `X-Forwarded-Proto` (ngrok's, since it appends), and removes `X-Forwarded-Host`, so Express falls
   back to `Host`, which ngrok routed on. With that applied, trusting the proxy is safe. It's exported
   as Express-compatible middleware.
-* **`listen()` applies it to every request and WebSocket upgrade**, ahead of the app's handlers
-  (`prependListener`), on servers it creates and servers passed in, since in `listen()` mode every
-  request arrives through ngrok. Then, for an Express app whose `trust proxy` is still the default,
-  it sets `true` (narrowed to `"loopback"` on the SDK's TCP fallback port). Both happen before the
-  server binds, and both are undone if `listen()` fails. Express can't distinguish "never set" from
-  an explicit `false`, so `trustProxy: false` opts out of both. Express is detected by shape (`get`,
-  `set`, and a `settings` object on a function), so nothing imports Express at runtime; verified on
-  Express 4.22 and 5.3.
-* **`forward()` documents two lines:** `app.set("trust proxy", "loopback")` and
-  `app.use(ngrokForwardedHeaders)` first. `true` stays wrong there: `app.listen(port)` listens on
-  every interface by default, so anyone on the network could send trusted headers.
-* Verified live with spoofed headers for both setups: the visitor's real IP, `https`, and the
-  endpoint's own hostname. Both are covered by live tests.
+* **The cleanup is automatic in `listen()`; setting `trust proxy` is not.** An earlier version set
+  `trust proxy` on the user's app by default. That changed app settings without being asked, which
+  surprises people debugging `req.ip` later, and Express treats `trust proxy` as the app owner's
+  decision. The cleanup, by contrast, only removes values a visitor could have faked, on requests
+  that all came through ngrok, and does nothing visible while `trust proxy` is off (Express ignores
+  the headers then). Keeping it on means the natural path, a user hitting `http` and turning on
+  `trust proxy` themselves, is safe without them knowing any of this. So:
+  * `listen()` applies the cleanup to every request and WebSocket upgrade, ahead of the app's
+    handlers (`prependListener`), on servers it creates and servers passed in. Opt out with
+    `ngrokForwardedHeaders: false`, for setups with another proxy in front of ngrok.
+  * `trustProxy: true` opts in to `listen()` setting `true` on the app (narrowed to `"loopback"` on
+    the SDK's TCP fallback port), restoring the previous value if `listen()` fails. It's rejected up
+    front for an `http.Server` (there's no app to set it on) and alongside
+    `ngrokForwardedHeaders: false` (the spoofable combination).
+  * Both happen before the server binds. Express is detected by shape (`get`, `set`, and a
+    `settings` object on a function), so nothing imports Express at runtime; verified on Express
+    4.22 and 5.3.
+* **`forward()` takes an optional `server`** and applies the same cleanup to it while the tunnel is
+  open, removing it on close. `forward()` deliberately doesn't need your app, so this is opt-in; the
+  README pairs it with `app.set("trust proxy", "loopback")`. `app.use(ngrokForwardedHeaders)` is the
+  alternative when the server isn't at hand. `true` stays wrong for `forward()`: `app.listen(port)`
+  listens on every interface by default, so anyone on the network could send trusted headers.
+* Verified live with spoofed headers: `listen()` with `trust proxy` set by the app itself, `listen()`
+  with `trustProxy: true`, `forward()` with `server`, and `forward()` with the middleware, all giving
+  the visitor's real IP, `https`, and the endpoint's own hostname. And by default, `listen()` leaves
+  the app's `trust proxy` untouched. All covered by live tests.
+
+**Chains, tested live.** A public endpoint forwarding with `forward-internal` to an internal
+`listen()` endpoint (the hop a cloud endpoint makes) is transparent: ngrok adds no
+`X-Forwarded-For` entry for the internal hop, `Host` stays the public hostname, and spoofing
+protection holds through the chain. A true cloud endpoint, which needs an API key, wasn't tested.
+With another proxy in front of ngrok, `req.ip` becomes that proxy's address, since a real proxy's
+`X-Forwarded-For` entry is indistinguishable from a visitor's spoofed one. That's documented, with
+`ngrokForwardedHeaders: false` as the way out.
+
+**Where the append behavior comes from.** The `X-Forwarded-*` headers are added by ngrok's cloud
+edge, not the SDK (the Rust `ngrok` crate doesn't touch them) or the agent. ngrok's request-headers
+docs say these headers are added by default but not how existing values are treated. So the
+cleanup's assumption, that ngrok appends to `X-Forwarded-For` and `X-Forwarded-Proto`, rests on
+observed behavior. The live spoofing tests are the guard against it changing.
 
 ngrok passing a visitor's `X-Forwarded-Host` through, and adding its own only when there isn't one,
 is worth raising with the ngrok team: it makes the header unusable for anything behind ngrok.
