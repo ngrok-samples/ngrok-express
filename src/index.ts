@@ -1,6 +1,8 @@
 import http from "node:http";
+import type { Socket } from "node:net";
 import ngrok from "@ngrok/ngrok";
 import type { Listener, Session } from "@ngrok/ngrok";
+import { closeTracker } from "./close-tracker.js";
 import {
   buildListener,
   ENDPOINT_OPTION_KEYS,
@@ -8,85 +10,130 @@ import {
   validateEndpoints,
   type EndpointOptions,
 } from "./endpoints.js";
-import { closeTracker } from "./close-tracker.js";
-import { applySessionOptions, type SessionOptions } from "./session.js";
+import { untrustedExpressApp } from "./express-app.js";
+import { ngrokForwardedHeaders } from "./forwarded-headers.js";
+import { applySessionOptions, SESSION_OPTION_KEYS, type SessionOptions } from "./session.js";
 
 export type { EndpointOptions } from "./endpoints.js";
 export type { SessionOptions } from "./session.js";
+export { ngrokForwardedHeaders } from "./forwarded-headers.js";
 
-// A local port (forwarded to as http://localhost:<port>), or any address the
-// SDK accepts, e.g. "https://localhost:8443", "192.168.1.5:3000", or a Unix socket path.
+/**
+ * Where `forward()` sends traffic: a port (forwarded to `http://localhost:<port>`),
+ * or any address the SDK accepts, such as `"https://localhost:8443"`,
+ * `"192.168.1.5:3000"`, or a Unix socket path.
+ */
 export type Upstream = number | string;
+
+/** An Express app (or any request handler), or an `http.Server` you've created but not started. */
+export type AppOrServer = http.RequestListener | http.Server;
 
 export interface ForwardEndpoint extends EndpointOptions {
   upstream: Upstream;
 }
 
-// An Express app (or any request handler), or an http.Server you've created
-// but not started, e.g. to attach a WebSocket server to it.
-export type AppOrServer = http.RequestListener | http.Server;
+export interface ListenOptions {
+  /**
+   * On by default. `listen()` keeps only the `X-Forwarded-*` values ngrok
+   * added (see `ngrokForwardedHeaders`), and if `app` is an Express app whose
+   * `trust proxy` isn't set, sets it, so `req.ip`, `req.protocol`, and
+   * `req.hostname` reflect the real visitor and can't be faked by them. Set
+   * `false` to leave both the headers and the app's settings alone.
+   */
+  trustProxy?: boolean;
+}
 
-export interface ListenEndpoint extends EndpointOptions {
+export interface ListenEndpoint extends EndpointOptions, ListenOptions {
   app: AppOrServer;
 }
 
-// What listen() bound the app to: a Unix socket (a named pipe on Windows), or
-// a random local TCP port if the SDK couldn't create a socket.
+/**
+ * Where `listen()` bound your app: a Unix socket (a named pipe on Windows), or
+ * a random local TCP port if the SDK couldn't create a socket.
+ */
 export type BoundTo = { kind: "socket"; path: string } | { kind: "tcp"; port: number };
 
 export interface ForwardTunnel {
+  /** The endpoint's public URL. */
   url: string;
-  // Settles when this endpoint stops forwarding: with undefined after close(),
-  // or with the Error that stopped it. Never rejects.
+  /**
+   * Settles when this endpoint stops forwarding: with `undefined` after
+   * `close()`, or with the `Error` that stopped it. Never rejects.
+   */
   closed: Promise<Error | undefined>;
+  /** Take the endpoint offline. Your app keeps running. Safe to call more than once. */
   close(): Promise<void>;
 }
 
 export interface ListenTunnel {
+  /** The endpoint's public URL. */
   url: string;
+  /** Where your app is listening locally. */
   boundTo: BoundTo;
+  /** The server running your app: yours if you passed one, otherwise the one `listen()` created. */
   server: http.Server;
+  /** Take the endpoint offline and stop the server. Safe to call more than once. */
   close(): Promise<void>;
 }
 
 export interface ForwardTunnels {
-  // Each endpoint's close() closes just that one; the session closes with the last.
+  /** One entry per endpoint, in input order. Each `close()` closes just that endpoint. */
   endpoints: (ForwardTunnel & { upstream: Upstream })[];
+  /** Close every endpoint that's still open. The connection to ngrok closes with the last one. */
   close(): Promise<void>;
 }
 
 export interface ListenTunnels {
-  // Each endpoint's close() closes just that one; the session closes with the last.
+  /** One entry per endpoint, in input order. Each `close()` closes just that endpoint. */
   endpoints: ListenTunnel[];
+  /** Close every endpoint that's still open. The connection to ngrok closes with the last one. */
   close(): Promise<void>;
 }
 
-// Opens a tunnel to an app you've already started, e.g. with app.listen(port).
-// If ngrok can't connect, this rejects but your app keeps serving locally.
+const UPSTREAM_KEY = { upstream: true };
+const LISTEN_KEYS = { app: true, trustProxy: true };
+const TRUST_PROXY_KEY = { trustProxy: true };
+
+/**
+ * Put an app you've already started online, such as one started with
+ * `app.listen(3000)`. If ngrok can't connect, this rejects but your app keeps
+ * serving locally.
+ */
 export async function forward(
   upstream: Upstream,
   options: EndpointOptions & SessionOptions = {},
 ): Promise<ForwardTunnel> {
+  assertKnownKeys(options, [ENDPOINT_OPTION_KEYS, SESSION_OPTION_KEYS], "forward()");
   const [endpoint, session] = splitOptions(options);
   const tunnels = await forwardMany([{ ...endpoint, upstream }], session);
   const [first] = tunnels.endpoints;
   return { url: first.url, closed: first.closed, close: tunnels.close };
 }
 
-// Starts your app and puts it online in one call, with no port to choose.
-// If ngrok can't connect, the app never starts: use forward() if it should
-// keep running locally regardless.
-export async function listen(app: AppOrServer, options: EndpointOptions & SessionOptions = {}): Promise<ListenTunnel> {
-  const [endpoint, session] = splitOptions(options);
-  const tunnels = await listenMany([{ ...endpoint, app }], session);
+/**
+ * Start your app and put it online in one call, with no port to choose. If
+ * ngrok can't connect, the app never starts: use `forward()` if it should keep
+ * running locally regardless.
+ */
+export async function listen(
+  app: AppOrServer,
+  options: EndpointOptions & SessionOptions & ListenOptions = {},
+): Promise<ListenTunnel> {
+  assertKnownKeys(options, [ENDPOINT_OPTION_KEYS, SESSION_OPTION_KEYS, TRUST_PROXY_KEY], "listen()");
+  const { trustProxy, ...rest } = options;
+  const [endpoint, session] = splitOptions(rest);
+  const tunnels = await listenMany([{ ...endpoint, app, trustProxy }], session);
   const [first] = tunnels.endpoints;
   return { url: first.url, boundTo: first.boundTo, server: first.server, close: tunnels.close };
 }
 
+/** `forward()` for several endpoints over one connection to ngrok. */
 export async function forwardMany(
   endpoints: ForwardEndpoint[],
   sessionOptions: SessionOptions = {},
 ): Promise<ForwardTunnels> {
+  for (const entry of endpoints) assertKnownKeys(entry, [ENDPOINT_OPTION_KEYS, UPSTREAM_KEY], "forwardMany() endpoint");
+  assertKnownKeys(sessionOptions, [SESSION_OPTION_KEYS], "session");
   validateEndpoints(endpoints);
   const targets = endpoints.map((e) => forwardAddr(e.upstream)).join(", ");
   const session = await openSession(
@@ -103,20 +150,21 @@ export async function forwardMany(
       opened.push({ url: requireUrl(listener.url()), upstream: entry.upstream });
     }
   } catch (err) {
-    await closeListenersAndSession(listeners, [], session);
+    await Promise.allSettled(listeners.map((l) => l.close()));
+    await ignoreErrors(session.close());
     throw err;
   }
 
   const { closeOne, closeAll } = closeTracker(
     listeners.length,
-    (i) => ignoreErrors(listeners[i].close()),
+    (i) => listeners[i].close(),
     () => session.close(),
   );
   return {
     endpoints: opened.map((endpoint, i) => ({
       ...endpoint,
-      // join() is only available on listeners made by listenAndForward, which
-      // is why listen() endpoints have no `closed`.
+      // join() only exists on listeners made by listenAndForward, which is why
+      // listen() endpoints have no `closed`.
       closed: listeners[i].join().then(
         () => undefined,
         (err: Error) => err,
@@ -127,10 +175,13 @@ export async function forwardMany(
   };
 }
 
+/** `listen()` for several apps over one connection to ngrok. */
 export async function listenMany(
   endpoints: ListenEndpoint[],
   sessionOptions: SessionOptions = {},
 ): Promise<ListenTunnels> {
+  for (const entry of endpoints) assertKnownKeys(entry, [ENDPOINT_OPTION_KEYS, LISTEN_KEYS], "listenMany() endpoint");
+  assertKnownKeys(sessionOptions, [SESSION_OPTION_KEYS], "session");
   validateEndpoints(endpoints);
   validateServers(endpoints);
   const session = await openSession(
@@ -139,7 +190,9 @@ export async function listenMany(
   );
 
   const listeners: Listener[] = [];
-  const servers: http.Server[] = [];
+  const servers: TrackedServer[] = [];
+  // Changes made to the caller's app or server, reverted if setup fails.
+  const undo: (() => void)[] = [];
   const opened = [];
   try {
     for (const entry of endpoints) {
@@ -147,15 +200,38 @@ export async function listenMany(
       // binds our server instead.
       const listener = await buildListener(session, entry).listen(false);
       listeners.push(listener);
-      const server = typeof entry.app === "function" ? http.createServer(entry.app) : entry.app;
+      const server = trackServer(typeof entry.app === "function" ? http.createServer(entry.app) : entry.app);
       servers.push(server);
+      undo.push(server.untrack);
+
+      // Every request here arrives through ngrok, so keeping only ngrok's
+      // X-Forwarded-* values is always correct, and makes trusting them safe.
+      // Done before binding, so no request arrives without it.
+      let expressApp;
+      if (entry.trustProxy !== false) {
+        undo.push(onEveryRequest(server.server, (req) => ngrokForwardedHeaders(req)));
+        expressApp = untrustedExpressApp(entry.app);
+      }
+      if (expressApp) {
+        expressApp.set("trust proxy", true);
+        undo.push(() => expressApp.set("trust proxy", false));
+      }
+
       // Typed as returning a Listener, but it's async and resolves once the
       // server is bound.
-      await withoutSdkSignalHandlers(() => ngrok.listen(server, listener));
-      opened.push({ url: requireUrl(listener.url()), boundTo: boundTo(server), server });
+      await withoutSdkSignalHandlers(() => ngrok.listen(server.server, listener));
+      const bound = boundTo(server.server);
+      // A Unix socket is reachable only through ngrok. The SDK's fallback, a
+      // random localhost port, is reachable by other local programs too, so
+      // trust only loopback there.
+      if (expressApp && bound.kind === "tcp") expressApp.set("trust proxy", "loopback");
+      opened.push({ url: requireUrl(listener.url()), boundTo: bound, server: server.server });
     }
   } catch (err) {
-    await closeListenersAndSession(listeners, servers, session);
+    await Promise.allSettled(listeners.map((l) => l.close()));
+    await Promise.all(servers.map(closeServer));
+    for (const revert of undo) revert();
+    await ignoreErrors(session.close());
     throw err;
   }
 
@@ -165,7 +241,7 @@ export async function listenMany(
     // forwarding task running, which keeps the process alive.
     async (i) => {
       await ignoreErrors(listeners[i].close());
-      await closeServers([servers[i]]);
+      await closeServer(servers[i]);
     },
     async () => {
       openListenTunnels.delete(closeAll);
@@ -181,28 +257,19 @@ export async function listenMany(
   };
 }
 
-async function closeListenersAndSession(listeners: Listener[], servers: http.Server[], session: Session) {
-  await Promise.allSettled(listeners.map((l) => l.close()));
-  await closeServers(servers);
-  await session.close();
+// TypeScript rejects unknown options at compile time; this catches them in
+// plain JavaScript, where a misspelling would otherwise be silently ignored.
+function assertKnownKeys(options: object, allowed: readonly object[], label: string): void {
+  for (const key of Object.keys(options)) {
+    if (!allowed.some((keys) => Object.hasOwn(keys, key))) throw new Error(`Unknown ${label} option "${key}".`);
+  }
 }
-
-// Closing is best effort: an endpoint ngrok already stopped can't be closed again.
-async function ignoreErrors(p: Promise<unknown>): Promise<void> {
-  await p.catch(() => {});
-}
-
-type MissingEndpointKey = Exclude<keyof EndpointOptions, (typeof ENDPOINT_OPTION_KEYS)[number]>;
-// Fails to compile if an EndpointOptions field is missing from ENDPOINT_OPTION_KEYS,
-// which would otherwise get silently treated as a session option.
-const allEndpointKeysListed: [MissingEndpointKey] extends [never] ? true : never = true;
-void allEndpointKeysListed;
 
 function splitOptions(options: EndpointOptions & SessionOptions): [EndpointOptions, SessionOptions] {
   const endpoint: Record<string, unknown> = {};
   const session: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(options)) {
-    ((ENDPOINT_OPTION_KEYS as readonly string[]).includes(key) ? endpoint : session)[key] = value;
+    (Object.hasOwn(ENDPOINT_OPTION_KEYS, key) ? endpoint : session)[key] = value;
   }
   return [endpoint as EndpointOptions, session as SessionOptions];
 }
@@ -241,39 +308,9 @@ async function openSession(options: SessionOptions, hint: string): Promise<Sessi
   }
 }
 
-const SIGNALS = ["SIGINT", "SIGTERM"] as const;
-const openListenTunnels = new Set<() => Promise<void>>();
-
-// ngrok.listen() adds a SIGINT/SIGTERM handler per call, and each one skips
-// itself when any other handler exists, so two calls leave Ctrl+C doing
-// nothing. Drop those; onSignal below replaces them for every listen() tunnel.
-async function withoutSdkSignalHandlers<T>(fn: () => T | Promise<T>): Promise<T> {
-  const before = new Map(SIGNALS.map((s) => [s, process.listeners(s)]));
-  try {
-    return await fn();
-  } finally {
-    for (const signal of SIGNALS) {
-      for (const handler of process.listeners(signal)) {
-        if (!before.get(signal)!.includes(handler)) process.removeListener(signal, handler);
-      }
-    }
-  }
-}
-
-function setSignalHandler(on: boolean): void {
-  for (const signal of SIGNALS) {
-    process.removeListener(signal, onSignal);
-    if (on) process.on(signal, onSignal);
-  }
-}
-
-function onSignal(signal: NodeJS.Signals): void {
-  // The app registered its own handler, so shutdown is its call.
-  if (process.listenerCount(signal) > 1) return;
-  setSignalHandler(false);
-  Promise.allSettled([...openListenTunnels].map((close) => close())).finally(() =>
-    process.kill(process.pid, signal),
-  );
+// Closing is best effort: an endpoint ngrok already stopped can't be closed again.
+async function ignoreErrors(p: Promise<unknown>): Promise<void> {
+  await p.catch(() => {});
 }
 
 function requireUrl(url: string | null): string {
@@ -288,6 +325,86 @@ function boundTo(server: http.Server): BoundTo {
   throw new Error("server is not listening");
 }
 
-function closeServers(servers: http.Server[]): Promise<void[]> {
-  return Promise.all(servers.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
+// Runs `fn` on every request and WebSocket upgrade, ahead of the app's own
+// handlers. Returns a function that removes it.
+function onEveryRequest(server: http.Server, fn: (req: http.IncomingMessage) => void): () => void {
+  const handler = (req: http.IncomingMessage) => fn(req);
+  server.prependListener("request", handler);
+  server.prependListener("upgrade", handler);
+  return () => {
+    server.removeListener("request", handler);
+    server.removeListener("upgrade", handler);
+  };
+}
+
+interface TrackedServer {
+  server: http.Server;
+  sockets: Set<Socket>;
+  untrack(): void;
+}
+
+// server.close() waits for every open connection to end, and an upgraded one
+// (a WebSocket) never ends on its own, so close() would hang. Track sockets so
+// closing can destroy them; server.closeAllConnections() skips upgraded ones.
+function trackServer(server: http.Server): TrackedServer {
+  const sockets = new Set<Socket>();
+  const onConnection = (socket: Socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  };
+  server.on("connection", onConnection);
+  return { server, sockets, untrack: () => server.removeListener("connection", onConnection) };
+}
+
+// Destroying open connections is safe here: they all arrive through the ngrok
+// listener, which is already closed, so nothing on them can reach a client.
+function closeServer({ server, sockets }: TrackedServer): Promise<void> {
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+    for (const socket of sockets) socket.destroy();
+  });
+}
+
+const SIGNALS = ["SIGINT", "SIGTERM"] as const;
+const openListenTunnels = new Set<() => Promise<void>>();
+let sdkListenQueue: Promise<unknown> = Promise.resolve();
+
+// ngrok.listen() adds a SIGINT/SIGTERM handler per call, and each one skips
+// itself when any other handler exists, so two calls leave Ctrl+C doing
+// nothing (AGENT-1585). Remove the handlers each call adds; onSignal replaces
+// them for every listen() tunnel. Calls run one at a time so a handler added
+// during one call can't be mistaken for another's, and onSignal is never removed.
+function withoutSdkSignalHandlers<T>(fn: () => T | Promise<T>): Promise<T> {
+  const run = sdkListenQueue.then(async () => {
+    const before = new Map(SIGNALS.map((s) => [s, process.listeners(s)]));
+    try {
+      return await fn();
+    } finally {
+      for (const signal of SIGNALS) {
+        for (const handler of process.listeners(signal)) {
+          if (handler !== onSignal && !before.get(signal)!.includes(handler)) process.removeListener(signal, handler);
+        }
+      }
+    }
+  });
+  sdkListenQueue = run.catch(() => {});
+  return run;
+}
+
+function setSignalHandler(on: boolean): void {
+  for (const signal of SIGNALS) {
+    process.removeListener(signal, onSignal);
+    if (on) process.on(signal, onSignal);
+  }
+}
+
+function onSignal(signal: NodeJS.Signals): void {
+  // The app registered its own handler, so shutdown is its call.
+  if (process.listenerCount(signal) > 1) return;
+  setSignalHandler(false);
+  // Re-send the signal once everything's closed, so Node exits the usual way.
+  // A second Ctrl+C during cleanup finds no handler and exits immediately.
+  Promise.allSettled([...openListenTunnels].map((close) => close())).finally(() =>
+    process.kill(process.pid, signal),
+  );
 }

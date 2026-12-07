@@ -27,6 +27,14 @@ test("forward: an invalid session option fails before connecting, not as a conne
   });
 });
 
+test("a misspelled option is rejected before connecting, not silently ignored", async () => {
+  const typo = { trafficPolciy: "x" } as never;
+  await assert.rejects(forward(3000, typo), /Unknown forward\(\) option "trafficPolciy"/);
+  await assert.rejects(listen(handler, typo), /Unknown listen\(\) option "trafficPolciy"/);
+  await assert.rejects(forwardMany([{ upstream: 3000, ...(typo as object) }]), /Unknown forwardMany\(\) endpoint option/);
+  await assert.rejects(listenMany([{ app: handler }], typo), /Unknown session option "trafficPolciy"/);
+});
+
 test("listen: rejects a server that's already listening before connecting", async () => {
   const server = http.createServer(handler);
   await new Promise<void>((resolve) => server.listen(0, resolve));

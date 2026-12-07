@@ -6,6 +6,8 @@ on:
 jobs:
   publish:
     name: Publish to npm
+    # Releases come from main only; workflow_dispatch can otherwise run on any branch.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # Trusted publishing: npm trusts this repo + workflow via GitHub OIDC,
     # so no NPM_TOKEN secret is required. Configure under the package's
@@ -37,28 +39,35 @@ jobs:
       - name: Build
         run: pnpm run build
 
+      # Unit tests only. The live tests already ran in CI on main, and running
+      # them here could overlap CI's and pick up its traffic on the shared dev domain.
       - name: Test
         run: pnpm test
-        env:
-          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
 
       - name: Publish
+        id: publish
         run: |
           name=$(node -p "require('./package.json').name")
           version=$(node -p "require('./package.json').version")
           echo "Package: ${name}@${version}"
 
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Not a release version, skipping publish and tag"
+            exit 0
+          fi
+          echo "release=true" >> "$GITHUB_OUTPUT"
+
           # skip any version that has already been published so reruns are safe
           if npm view "${name}@${version}" version > /dev/null 2>&1; then
             echo "${name}@${version} already exists on npm. Skipping publish."
-          elif [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          else
             echo "Publishing release version $version"
             npm publish --access public
-          else
-            echo "Not a release version, skipping publish"
           fi
 
+      # Runs for any release version, so a rerun after a failed tag push still tags it.
       - name: Tag Release
+        if: steps.publish.outputs.release == 'true'
         run: |
           git config user.name "GitHub Action"
           git config user.email noreply@ngrok.com

@@ -1,33 +1,47 @@
-// Copied from ngrok-nextjs/src/tunnels.ts. A shared package was weighed and
-// deferred (see DESIGN.md), so keep the two copies in sync by hand.
+// parseEndpointUrl, buildListener, validateUrlGroups, and forwardAddr started as
+// copies of ngrok-nextjs/src/tunnels.ts and have since grown Express-specific
+// options. A shared package was weighed and deferred (see DESIGN.md), so fixes
+// to the common logic need making in both places by hand.
 import type { Session } from "@ngrok/ngrok";
 
-// Deliberately minimal: Traffic Policy supersedes the SDK's per-module options
-// (oauth, basicAuth, allowCidr, headers), so those all go through trafficPolicy.
+/**
+ * Options for one ngrok endpoint. Deliberately minimal: Traffic Policy
+ * supersedes the SDK's per-module options (OAuth, basic auth, IP restrictions,
+ * headers), so configure those with `trafficPolicy`.
+ */
 export interface EndpointOptions {
-  // Public URL to request. The scheme picks the endpoint type (http/https,
-  // tls, tcp). Omit to use the account's default dev domain.
+  /**
+   * The public URL to request, such as `https://myapp.ngrok.app`. The scheme
+   * picks the endpoint type: `http`/`https`, `tls`, or `tcp`. Omit it to use
+   * your account's dev domain.
+   */
   url?: string;
-  // Lets several listeners share one url with load-balanced routing.
+  /** Let several endpoints share one URL, with ngrok load-balancing between them. */
   pooling?: boolean;
-  // Raw Traffic Policy document (YAML or JSON). See https://ngrok.com/docs/traffic-policy/.
+  /** A Traffic Policy document, in YAML or JSON. See https://ngrok.com/docs/traffic-policy/. */
   trafficPolicy?: string;
-  // Kept separate from trafficPolicy: Traffic Policy has no equivalent setting.
+  /** Where the endpoint is reachable from. `internal` requires a `url` ending in `.internal`. */
   binding?: "public" | "internal" | "kubernetes";
-  // Set false to accept an untrusted (e.g. self-signed) certificate from an https:// upstream.
+  /** Set `false` to accept a self-signed or otherwise untrusted certificate from an `https://` upstream. */
   verifyUpstreamTls?: boolean;
-  // Protocol ngrok speaks to your app: "http2" for HTTP/2 upstreams such as gRPC. HTTP endpoints only.
+  /** The protocol ngrok uses to talk to your app: `"http2"` for HTTP/2 apps such as gRPC servers. HTTP endpoints only. */
   appProtocol?: "http1" | "http2";
 }
 
-export const ENDPOINT_OPTION_KEYS = [
-  "url",
-  "pooling",
-  "trafficPolicy",
-  "binding",
-  "verifyUpstreamTls",
-  "appProtocol",
-] as const satisfies readonly (keyof EndpointOptions)[];
+/**
+ * Every `EndpointOptions` field, used to split a single options object into
+ * endpoint and session options. `satisfies` makes a missing or misspelled
+ * field a compile error, so a new endpoint option can't be silently treated as
+ * a session option.
+ */
+export const ENDPOINT_OPTION_KEYS = {
+  url: true,
+  pooling: true,
+  trafficPolicy: true,
+  binding: true,
+  verifyUpstreamTls: true,
+  appProtocol: true,
+} satisfies Record<keyof EndpointOptions, true>;
 
 export type ParsedEndpoint =
   | { kind: "default" }
@@ -49,17 +63,28 @@ export function parseEndpointUrl(url: string | undefined): ParsedEndpoint {
   }
 
   const proto = parsed.protocol.replace(":", "");
+  // Only the host is passed to the SDK, so anything else would be silently dropped.
+  const hostOnly = () => {
+    if (parsed.port || (parsed.pathname && parsed.pathname !== "/") || parsed.search || parsed.hash) {
+      throw new Error(
+        `Endpoint url "${url}" should be just a scheme and host, such as https://myapp.ngrok.app, ` +
+          "with no port, path, or query.",
+      );
+    }
+  };
   switch (proto) {
     case "http":
     case "https":
+      hostOnly();
       return { kind: "http", hostname: parsed.hostname, scheme: proto.toUpperCase() as "HTTP" | "HTTPS" };
     case "tls":
+      hostOnly();
       return { kind: "tls", hostname: parsed.hostname };
     case "tcp":
       // TCP addresses are host:port, not a bare domain, e.g. "2.tcp.ngrok.io:21746".
       return { kind: "tcp", remoteAddr: parsed.host };
     default:
-      throw new Error(`Endpoint url "${url}" has unsupported proto "${proto}:" — expected http, https, tcp, or tls.`);
+      throw new Error(`Endpoint url "${url}" has unsupported scheme "${proto}:". Expected http, https, tcp, or tls.`);
   }
 }
 
@@ -88,8 +113,9 @@ export function forwardAddr(upstream: number | string): string {
   return typeof upstream === "number" ? `http://localhost:${upstream}` : upstream;
 }
 
-// Everything checkable without a network round-trip, run before connecting.
+/** Everything checkable without a network round-trip, run before connecting. */
 export function validateEndpoints(endpoints: EndpointOptions[]): void {
+  if (endpoints.length === 0) throw new Error("Pass at least one endpoint.");
   for (const entry of endpoints) {
     const parsed = parseEndpointUrl(entry.url);
     if (entry.appProtocol && (parsed.kind === "tls" || parsed.kind === "tcp")) {
@@ -99,6 +125,14 @@ export function validateEndpoints(endpoints: EndpointOptions[]): void {
   validateUrlGroups(endpoints);
 }
 
+// Scheme plus lowercased host, so "https://API.ngrok.app" and
+// "https://api.ngrok.app/" count as the same endpoint.
+function urlKey(url: string | undefined): string {
+  if (!url) return "";
+  const { protocol, host } = new URL(url);
+  return `${protocol}//${host.toLowerCase()}`;
+}
+
 // ngrok lets two listeners in one session claim the same url without any
 // error; only one of them then gets traffic, and which one varies run to run
 // (confirmed live). An endpoint with no url uses the account's default dev
@@ -106,15 +140,15 @@ export function validateEndpoints(endpoints: EndpointOptions[]): void {
 export function validateUrlGroups(endpoints: EndpointOptions[]): void {
   const groups = new Map<string, number[]>();
   endpoints.forEach((entry, i) => {
-    const key = entry.url ?? "";
+    const key = urlKey(entry.url);
     groups.set(key, [...(groups.get(key) ?? []), i]);
   });
 
-  for (const [url, indices] of groups) {
+  for (const [key, indices] of groups) {
     if (indices.length <= 1) continue;
     if (indices.every((i) => endpoints[i].pooling)) continue;
 
-    const label = url || "the account's default dev domain";
+    const label = key || "the account's default dev domain";
     throw new Error(
       `Endpoints at indices ${indices.join(", ")} would all share ${label}. Without endpoint ` +
         "pooling, only one of them receives traffic (which one isn't predictable) and the rest " +

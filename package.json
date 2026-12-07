@@ -3,6 +3,15 @@
   "version": "0.1.0",
   "description": "Put an Express app online through ngrok in one call, with no separate binary.",
   "license": "MIT",
+  "keywords": [
+    "ngrok",
+    "express",
+    "tunnel",
+    "localhost",
+    "webhook",
+    "public-url",
+    "traffic-policy"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ngrok-samples/ngrok-express.git"
@@ -24,19 +33,21 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\" && tsc",
     "dev": "tsc --watch",
     "prepare": "npm run build",
-    "test": "tsc -p tsconfig.test.json && node --test 'dist-test/**/*.test.js'"
+    "test": "node -e \"require('fs').rmSync('dist-test', { recursive: true, force: true })\" && tsc -p tsconfig.test.json && cd dist-test && node --test"
   },
   "dependencies": {
-    "@ngrok/ngrok": "^1.7.0"
+    "@ngrok/ngrok": "^1.8.1"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
     "@types/node": "^26.1.2",
+    "@types/ws": "^8.18.2",
     "express": "^5.1.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "ws": "^8.23.1"
   },
   "engines": {
     "node": ">=18"

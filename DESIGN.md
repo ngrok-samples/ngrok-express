@@ -1,5 +1,10 @@
 # ngrok + Express Integration — Design Sketch (v0)
 
+> **Reading this doc:** it's a design log, written in the order decisions were made, so earlier
+> sections sometimes describe an option that a later section revises. The
+> [README](README.md) is the reference for the current API. The most recent decisions are in
+> **Added after a gap review against the raw SDK** and **Express-specific: `trust proxy`**.
+
 Fourth in the "ngrok SDK + popular framework" series, after
 [`ngrok-nextjs`](../ngrok-nextjs) (JS SDK + Next.js), [`ngrok-axum`](../ngrok-axum) (Rust SDK +
 Axum), and [`ngrok-fastapi`](../ngrok-fastapi) (Python SDK + FastAPI). This one targets the same
@@ -332,6 +337,126 @@ session.
 
 Still deliberately left out: adding endpoints to an existing session later, listener introspection
 (`id()`, `metadata()`), listener labels (`metadata`, `forwardsTo`), and logging.
+
+## Express-specific: `trust proxy`
+
+Until this point almost nothing in the package was Express-specific: it accepts any request handler
+or `http.Server`. This is the one place it does something only an Express integration can.
+
+Measured live, through ngrok, in both modes (`req.protocol` / `req.ip`):
+
+| Mode | `trust proxy` unset | `"loopback"` | `true` |
+|---|---|---|---|
+| `forward` | `http` / `::1` | `https` / visitor | `https` / visitor |
+| `listen` | `http` / `undefined` | `http` / `undefined` | `https` / visitor |
+
+ngrok sends `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host`, and preserves `Host`, so
+`req.hostname` is right regardless. Express ignores the forwarded headers by default, so an app
+building URLs from `req.protocol` (OAuth redirect URIs, absolute links) gets `http://` behind an
+`https://` URL, and `req.ip` is wrong. Express's own docs point to `"loopback"`, which works for
+`forward` but **silently does nothing in `listen` mode**: connections through the SDK's Unix socket
+have no remote address, so `proxy-addr` never matches them as trusted. Only `true` works there.
+
+**First decision, later found unsafe.** `listen()` set `trust proxy` to `true` on its own, on the
+reasoning that only ngrok can reach the socket; `forward()` documented `"loopback"`. The independent
+review flagged that visitors can send `X-Forwarded-*` headers themselves, and a live test with
+spoofed headers confirmed it was worse than suspected:
+
+| Visitor sends | ngrok delivers | Effect once Express trusts ngrok |
+|---|---|---|
+| `X-Forwarded-For: 6.6.6.6` | `6.6.6.6, <real IP>` (appends) | `true`: `req.ip` is `6.6.6.6`. `"loopback"` or `1` count hops from the right, so they get the real IP. |
+| `X-Forwarded-Proto: http` | `http, https` (appends) | `req.protocol` is `http` under every setting: Express reads the first entry. |
+| `X-Forwarded-Host: evil.example` | `evil.example` (passed through; ngrok only adds its own when absent) | `req.hostname` is `evil.example` under every setting, including the documented `"loopback"`: host-header injection. |
+
+So no `trust proxy` value alone is safe behind ngrok. Express takes the visitor-controlled first
+entry of `X-Forwarded-Proto` and `X-Forwarded-Host` regardless of hop count.
+
+**Decided instead:**
+
+* **`ngrokForwardedHeaders` keeps only ngrok's values:** the last entry of `X-Forwarded-For` and
+  `X-Forwarded-Proto` (ngrok's, since it appends), and removes `X-Forwarded-Host`, so Express falls
+  back to `Host`, which ngrok routed on. With that applied, trusting the proxy is safe. It's exported
+  as Express-compatible middleware.
+* **`listen()` applies it to every request and WebSocket upgrade**, ahead of the app's handlers
+  (`prependListener`), on servers it creates and servers passed in, since in `listen()` mode every
+  request arrives through ngrok. Then, for an Express app whose `trust proxy` is still the default,
+  it sets `true` (narrowed to `"loopback"` on the SDK's TCP fallback port). Both happen before the
+  server binds, and both are undone if `listen()` fails. Express can't distinguish "never set" from
+  an explicit `false`, so `trustProxy: false` opts out of both. Express is detected by shape (`get`,
+  `set`, and a `settings` object on a function), so nothing imports Express at runtime; verified on
+  Express 4.22 and 5.3.
+* **`forward()` documents two lines:** `app.set("trust proxy", "loopback")` and
+  `app.use(ngrokForwardedHeaders)` first. `true` stays wrong there: `app.listen(port)` listens on
+  every interface by default, so anyone on the network could send trusted headers.
+* Verified live with spoofed headers for both setups: the visitor's real IP, `https`, and the
+  endpoint's own hostname. Both are covered by live tests.
+
+ngrok passing a visitor's `X-Forwarded-Host` through, and adding its own only when there isn't one,
+is worth raising with the ngrok team: it makes the header unusable for anything behind ngrok.
+
+## Pre-review pass
+
+Before handing the repo to a reviewer, a pass over the whole codebase found and fixed:
+
+* **`close()` hung while a WebSocket client stayed connected** (confirmed live: still pending after
+  10 seconds). `server.close()` waits for every connection to end, an upgraded connection never
+  does, and `server.closeAllConnections()` doesn't track upgraded sockets. `listen()` now tracks a
+  server's sockets and destroys them on close, which is safe because they all arrive through the
+  ngrok listener, already closed by then. Verified: resolves in under 100ms with a client connected.
+  The same fix applies to Ctrl+C, which closes through the same path.
+* **`forwardMany([])`/`listenMany([])` opened a session and returned nothing**, leaving a connected
+  session nothing could close. Now rejected before connecting.
+* **The collision check compared raw URL strings**, so `https://API.ngrok.app` and
+  `https://api.ngrok.app/` slipped past it. It now compares scheme plus lowercased host. The scheme
+  stays in the key because ngrok treats `http://` and `https://` on one host as separate endpoints
+  (confirmed live: each served its own app).
+* **The `@ngrok/ngrok` range allowed 1.7.0**, which lacks the reconnect methods behind the
+  `reconnect*` session options, so a project already on 1.7.0 would get a `TypeError`. Now
+  `^1.8.1`, the version everything here was tested against.
+* **The test script relied on `node --test` expanding a glob**, which only Node 21+ does, while
+  `engines` claims Node 18. It now runs `node --test` inside `dist-test/`, using Node's default test
+  discovery on every version.
+* Also: JSDoc on the public API so it shows in editors and the published `.d.ts`, a plain
+  `satisfies Record<keyof EndpointOptions, true>` object in place of a type-level trick for keeping
+  the option split in sync, `keywords` in `package.json` for npm search, CI on pushes and pull
+  requests across Node 18, 20, 22, and 24, and live tests (`src/live.test.ts`, skipped without
+  `NGROK_AUTHTOKEN`) covering the SDK workarounds: Ctrl+C with two apps, exiting after `close()`, the
+  WebSocket close, `trust proxy`, and per-endpoint close. Live tests run in one CI job only, since
+  parallel jobs would pool the same dev domain and receive each other's traffic.
+
+An independent review of that state then found, all checked against the code and fixed:
+
+* **Header spoofing behind `trust proxy`**, covered in **Express-specific: `trust proxy`** above.
+* **Overlapping `close()` calls could close the session early.** `closeTracker` marked an endpoint
+  closed before its close finished, so a concurrent `closeAll()` (for example Ctrl+C racing the
+  app's own shutdown) closed the session while a listener was still closing, which reintroduces SDK
+  bug 2's hang, and resolved before the server had closed. It now keeps one promise per endpoint,
+  returns it on repeat calls, and closes the session only after every endpoint's close has settled.
+  Unit tests now cover overlapping closes.
+* **Overlapping `listen()` calls could remove each other's signal handler**, since every handler
+  added during a pending `ngrok.listen()` was removed. Calls into `ngrok.listen()` now run one at a
+  time, and our own `onSignal` is never removed.
+* **`SessionOptions` lost its docs in the published types**: its comments were `//`, which the
+  compiler drops. Now JSDoc.
+* **`handleDisconnection` was documented as "return `false` to stop reconnecting."** The SDK's own
+  docs say returning `false` makes the session throw an uncaught error. The docs now say that.
+* **A failed `session.close()` during setup cleanup hid the original error.** Cleanup errors are now
+  ignored there, so the original error surfaces.
+* **Misspelled options were silently ignored in plain JavaScript** (falling through into session
+  options). Unknown keys are now rejected, using `SESSION_OPTION_KEYS` alongside
+  `ENDPOINT_OPTION_KEYS`.
+* **A path, query, or port in `url` was silently dropped**, since only the host reaches the SDK. Now
+  rejected.
+* **`publish.yml`** ran live tests (overlapping CI's on the shared dev domain), could run from any
+  branch, and tagged releases that were never published. It now runs unit tests only, runs from
+  `main` only, and tags only release versions.
+* **`dist/` and `dist-test/` were never cleared**, so a deleted test's compiled file kept running.
+  Both are now cleared before each build.
+* Documented: `listen()` endpoints can't report that they stopped (the SDK gives no handle), and
+  Express 4 and 5 are both supported.
+
+Considered and left as is: keeping `engines` at `>=18` even though Node 18 and 20 are past end of
+life, since Express 5 still supports 18 and CI now tests the claim.
 
 ## Config surface — same conclusions, not re-derived a fourth time
 

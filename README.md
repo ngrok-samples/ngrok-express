@@ -27,7 +27,7 @@ app.listen(3000, async () => {
 
 Without a `url` option, your app gets your account's dev domain, which stays the same across restarts. That makes it a stable URL to register for webhooks or OAuth callbacks.
 
-The package works with both `import` and `require`.
+The package works with both `import` and `require`, and with Express 4 and 5. Express isn't a dependency: `listen()` takes any Node request handler.
 
 ## Choose `forward()` or `listen()`
 
@@ -75,6 +75,8 @@ console.log(`online at ${tunnel.url}`);
 
 Resolves to `{ url, boundTo, server, close() }`, where `server` is the `http.Server` running your app.
 
+Unlike `forward()`, there's no `closed` promise: the SDK gives `listen()` endpoints no way to report that they stopped, and only logs the error. If you set `reconnectMaxAttempts` and the tunnel gives up, the server keeps running with nothing pointing at it. Use `handleDisconnection` to notice connection trouble.
+
 To attach something to the server yourself, like a WebSocket server, create it first and pass the server instead of the app. Don't start it; `listen()` does that:
 
 ```js
@@ -98,12 +100,31 @@ Both functions take the same options:
 
 | Option | Type | Description |
 |---|---|---|
-| `url` | `string` | The public URL to request, such as `https://myapp.ngrok.app`. Include the scheme. Omit it to use your account's dev domain. |
+| `url` | `string` | The public URL to request, such as `https://myapp.ngrok.app`: a scheme and host, with no path or port. Omit it to use your account's dev domain. |
 | `pooling` | `boolean` | Share one URL across several endpoints, with ngrok load-balancing traffic between them. Required when more than one endpoint uses the same URL. |
 | `trafficPolicy` | `string` | A [Traffic Policy](https://ngrok.com/docs/traffic-policy/) document, in YAML or JSON. Use it for authentication, IP restrictions, header changes, webhook verification, and more. |
 | `binding` | `"public" \| "internal" \| "kubernetes"` | Where the endpoint is reachable from. `internal` requires a `url` ending in `.internal` or `.ngrok.direct`. |
 | `verifyUpstreamTls` | `boolean` | Set `false` to accept a self-signed or otherwise untrusted certificate from an `https://` upstream. Verification is on by default. |
 | `appProtocol` | `"http1" \| "http2"` | The protocol ngrok uses to talk to your app. Set `"http2"` for an HTTP/2-only app, such as a gRPC server. HTTP endpoints only. |
+
+For example, to require a username and password:
+
+```js
+await forward(3000, {
+  trafficPolicy: `
+on_http_request:
+  - actions:
+      - type: basic-auth
+        config:
+          credentials:
+            - "user:password123"
+`,
+});
+```
+
+`listen()` also takes `trustProxy`, on by default; see [The visitor's IP and `https`](#the-visitors-ip-and-https).
+
+A misspelled option is an error rather than being silently ignored, including in plain JavaScript.
 
 ### Session options
 
@@ -122,7 +143,7 @@ These configure the connection to ngrok rather than an endpoint. Pass them in th
 | `serverAddr` | `string` | Address of a custom agent ingress. |
 | `rootCas` | `string` | `"trusted"` (the default), `"host"` to use your OS's certificates, or a path to a PEM file. |
 | `caCert` | `Uint8Array` | A CA certificate, for connecting through a proxy that inspects TLS. |
-| `handleDisconnection` | `(addr, error) => boolean` | Called before each reconnect attempt. Return `false` to stop reconnecting. |
+| `handleDisconnection` | `(addr, error) => boolean` | Called before each reconnect attempt. Per the SDK, returning `false` makes the session throw an uncaught error instead of reconnecting. |
 | `handleHeartbeat` | `(latency) => void` | Called with the latency in milliseconds each time a heartbeat reply arrives. |
 | `handleStopCommand`, `handleRestartCommand`, `handleUpdateCommand` | functions | Called when the ngrok dashboard or API asks this session to stop, restart, or update. |
 
@@ -135,20 +156,25 @@ await forward(3000, {
 });
 ```
 
-For example, to require a username and password:
+## The visitor's IP and `https`
 
-```js
-await forward(3000, {
-  trafficPolicy: `
-on_http_request:
-  - actions:
-      - type: basic-auth
-        config:
-          credentials:
-            - "user:password123"
-`,
-});
-```
+Requests reach your app through ngrok, so by default Express thinks every request came from your own machine over plain `http`. ngrok sends the real details in `X-Forwarded-*` headers, but Express ignores them unless its `trust proxy` setting says to trust them. Without it, `req.protocol` is `"http"` even on your `https://` URL, which breaks links you build from it (an OAuth redirect URI, for example), and `req.ip` isn't the visitor's.
+
+Turning on `trust proxy` alone isn't safe, though, because visitors can send these headers too. ngrok adds its own values to `X-Forwarded-For` and `X-Forwarded-Proto` after any the visitor sent, and passes a visitor's `X-Forwarded-Host` through untouched. Express reads the visitor's values, so a request with `X-Forwarded-Host: evil.example` sets `req.hostname` to `evil.example`, which is enough to point a password-reset link at someone else's site. `ngrokForwardedHeaders` fixes that by keeping only ngrok's values and removing `X-Forwarded-Host`, so Express falls back to `Host`, which ngrok routed the request on.
+
+- **With `listen()`, all of this is handled for you.** It applies `ngrokForwardedHeaders` to every request, and when you pass an Express app whose `trust proxy` isn't set, it sets it. So `req.ip`, `req.protocol`, `req.secure`, and `req.hostname` reflect the visitor, and the visitor can't change them. If you pass an `http.Server` instead of the app, the headers are still cleaned up, but set `app.set("trust proxy", true)` on the app yourself. Pass `trustProxy: false` to leave the headers and your app's settings alone.
+- **With `forward()`, add two lines**, since `forward()` never sees your app:
+
+  ```js
+  import { forward, ngrokForwardedHeaders } from "@ngrok/express";
+
+  app.set("trust proxy", "loopback");
+  app.use(ngrokForwardedHeaders); // before your other middleware and routes
+  ```
+
+  `"loopback"` trusts the headers only on connections from your own machine, which is where ngrok connects from. Don't use `true` here: your app's port is usually reachable from your network, and `true` would let anyone there send headers Express trusts. (With `listen()`, `true` is the right value instead: `"loopback"` can't match there, because connections through its socket have no IP address.)
+
+Both setups were tested against real ngrok with spoofed headers.
 
 ## Multiple endpoints
 
@@ -176,7 +202,7 @@ Many setups don't need a second endpoint at all. To keep `/webhooks` public whil
 
 ## Shutting down
 
-Call `close()` on whatever `forward()`, `listen()`, or their `Many` versions returned, or on a single entry in `endpoints`. It closes the endpoints, and for `listen()` it also stops the server and removes the socket. Calling it more than once is harmless.
+Call `close()` on whatever `forward()`, `listen()`, or their `Many` versions returned, or on a single entry in `endpoints`. It closes the endpoints, and for `listen()` it also stops the server, closes any connections still open (WebSockets included), and removes the socket. Calling it more than once is harmless.
 
 Ctrl+C also works. For `listen()` tunnels, `@ngrok/express` closes everything before exiting. If your app registers its own `SIGINT` or `SIGTERM` handler, it leaves shutdown to you.
 
@@ -187,6 +213,8 @@ pnpm install
 pnpm build
 pnpm test
 ```
+
+`pnpm test` runs the unit tests. Set `NGROK_AUTHTOKEN` to also run the live tests in `src/live.test.ts`, which open real ngrok endpoints on your dev domain to check behavior the unit tests can't, such as Ctrl+C handling and the process exiting after `close()`.
 
 The examples in [`examples/`](examples/) run against the built package:
 

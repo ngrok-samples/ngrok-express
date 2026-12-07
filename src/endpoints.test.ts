@@ -75,8 +75,15 @@ test("parseEndpointUrl: missing scheme throws", () => {
   assert.throws(() => parseEndpointUrl("app.ngrok.app"), /must include a scheme/);
 });
 
+test("parseEndpointUrl: a path, query, or port on an http or tls url throws", () => {
+  for (const url of ["https://a.ngrok.app/api", "https://a.ngrok.app?x=1", "https://a.ngrok.app:8443", "tls://a.ngrok.app/x"]) {
+    assert.throws(() => parseEndpointUrl(url), /just a scheme and host/, url);
+  }
+  assert.doesNotThrow(() => parseEndpointUrl("https://a.ngrok.app/"));
+});
+
 test("parseEndpointUrl: unsupported scheme throws", () => {
-  assert.throws(() => parseEndpointUrl("ftp://app.ngrok.app"), /unsupported proto/);
+  assert.throws(() => parseEndpointUrl("ftp://app.ngrok.app"), /unsupported scheme/);
 });
 
 test("validateUrlGroups: a single endpoint never throws", () => {
@@ -96,6 +103,21 @@ test("validateUrlGroups: two endpoints sharing an explicit url with no pooling t
     () => validateUrlGroups([{ url: "https://a.ngrok.app" }, { url: "https://a.ngrok.app" }]),
     /https:\/\/a\.ngrok\.app/,
   );
+});
+
+test("validateUrlGroups: urls differing only in host case or a trailing slash collide", () => {
+  assert.throws(
+    () => validateUrlGroups([{ url: "https://API.ngrok.app" }, { url: "https://api.ngrok.app/" }]),
+    /https:\/\/api\.ngrok\.app/,
+  );
+});
+
+test("validateUrlGroups: the same host over http and https doesn't collide", () => {
+  assert.doesNotThrow(() => validateUrlGroups([{ url: "http://a.ngrok.app" }, { url: "https://a.ngrok.app" }]));
+});
+
+test("validateEndpoints: an empty list throws", () => {
+  assert.throws(() => validateEndpoints([]), /at least one endpoint/);
 });
 
 test("validateUrlGroups: pooling on every colliding entry does not throw", () => {
