@@ -194,7 +194,7 @@ pnpm test
 
 `pnpm test` runs the unit tests. Set `NGROK_AUTHTOKEN` to also run the live tests in `src/live.test.ts`, which open real ngrok endpoints on your dev domain to check behavior the unit tests can't, such as Ctrl+C handling and the process exiting after `close()`.
 
-The examples in [`examples/`](examples/) run against the built package:
+For a complete app that installs the package from npm, see [`examples/app/`](examples/app/). The other examples in [`examples/`](examples/) run against the built package:
 
 ```sh
 NGROK_AUTHTOKEN=<YOUR_AUTHTOKEN> node examples/listen.mjs
