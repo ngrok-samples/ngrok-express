@@ -433,9 +433,9 @@ have, and a tested way to act on it. So:
 * `ngrokForwardedHeaders` stays as an exported, opt-in middleware.
 * A README section explained why `req.protocol` says `http`, why `trust proxy` alone is unsafe
   behind ngrok, the two lines that fix both (`true` for `listen()`, `"loopback"` for `forward()`),
-  and when to skip the middleware (a proxy in front, a `Host` rewrite, reading the raw chain). It's
-  been pulled from the README for now, pending a recommendation from a frontend engineer on how
-  (and whether) to present it. `ngrokForwardedHeaders` is still exported, just undocumented.
+  and when to skip the middleware (a proxy in front, a `Host` rewrite, reading the raw chain). It
+  was pulled from the README pending a JS engineer's review, then rewritten around the edge policy
+  below.
 * Live tests check that `listen()` leaves the app's setting and headers alone, and that the
   documented setups for both modes resist spoofed headers.
 
@@ -451,6 +451,37 @@ observed behavior. The live spoofing tests are the guard against it changing.
 The root cause is ngrok passing a visitor's `X-Forwarded-Host` through and adding its own only when
 there isn't one, which makes the header unusable for anything behind ngrok. Fixed at the edge, it
 would protect every ngrok user, not just this package's, so it should be raised with the ngrok team.
+
+**Revised after review: an opt-in edge policy, `forwardedHeaders`.** A JS engineer's review framed
+this as an edge problem more than an Express one: the passthrough is documented ngrok behavior
+([upstream headers](https://ngrok.com/docs/gateway/endpoints/http#upstream-headers)), the same
+spoof hits Rails, Django, Fastify, and Next.js behind ngrok, and only the edge knows which value came
+from the visitor. His advice: keep `ngrokForwardedHeaders` opt-in and never touch app settings, bring
+the README section back leading with the symptom, and try fixing the headers in a Traffic Policy,
+which the library could document or apply.
+
+Tested live with spoofed headers before building anything:
+
+* A rule that runs `remove-headers` on all three headers, then `add-headers` with
+  `${conn.client_ip}`, `${req.url.scheme}`, and `${req.host}`, gives Express the right `req.ip`,
+  `req.protocol`, and `req.hostname` in both modes. `remove-headers` also drops ngrok's own copies,
+  and ngrok adds nothing after the policy runs, so each header arrives with one value.
+* With a later rule rewriting `Host`, `${req.host}` is still the public host, so `X-Forwarded-Host`
+  stays right. That's the case the middleware gets wrong.
+* `trust proxy: 1` works with `listen()`, but not as one setting for both modes: with `forward()`,
+  anything that reaches the local port directly is trusted too, so `forward()` keeps `"loopback"`.
+
+So `forwardedHeaders: true` puts that rule first in the endpoint's `on_http_request`, ahead of the
+user's own `trafficPolicy`. Merging means parsing the user's policy, so the package now depends on
+`yaml` (no dependencies of its own; JSON is valid YAML, so it reads both) and sends the merged
+policy as JSON. It's opt-in, matching the review and the earlier decision not to change behavior
+nobody asked for, and it's HTTP-only. The README presents it as the fix and the middleware as the
+alternative for people who don't want the library adding to their policy. Live tests cover both
+modes, including a user policy that rewrites `Host`.
+
+Still open: raising with the HTTP edge team whether ngrok should overwrite `X-Forwarded-Host` and
+`-Proto` by default, or trust incoming values only from configured IPs. If it does, this option
+becomes redundant but harmless.
 
 ## Pre-review pass
 

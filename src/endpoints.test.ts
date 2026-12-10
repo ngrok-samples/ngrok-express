@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildListener, forwardAddr, parseEndpointUrl, validateEndpoints, validateUrlGroups } from "./endpoints.js";
+import {
+  buildListener,
+  forwardAddr,
+  parseEndpointUrl,
+  validateEndpoints,
+  validateUrlGroups,
+  withForwardedHeaders,
+} from "./endpoints.js";
 
 // A session whose endpoint builders record each method call.
 function recordingSession() {
@@ -30,6 +37,64 @@ test("validateEndpoints: appProtocol on a tcp or tls url throws", () => {
   assert.throws(() => validateEndpoints([{ url: "tcp://1.tcp.ngrok.io:12345", appProtocol: "http2" }]), /HTTP endpoints only|only applies to HTTP/);
   assert.throws(() => validateEndpoints([{ url: "tls://a.ngrok.app", appProtocol: "http2" }]), /only applies to HTTP/);
   assert.doesNotThrow(() => validateEndpoints([{ appProtocol: "http2" }]));
+});
+
+const ruleNames = (policy: string) =>
+  (JSON.parse(policy).on_http_request as { name?: string }[]).map((rule) => rule.name ?? "unnamed");
+
+test("withForwardedHeaders: no policy becomes just the forwarded-headers rule", () => {
+  assert.deepEqual(ruleNames(withForwardedHeaders(undefined)), ["NgrokExpressForwardedHeaders"]);
+});
+
+test("withForwardedHeaders: runs before the user's YAML rules and keeps other phases", () => {
+  const policy = withForwardedHeaders(`
+on_http_request:
+  - name: Auth
+    actions:
+      - type: basic-auth
+        config:
+          credentials: ["user:password123"]
+on_http_response:
+  - actions:
+      - type: add-headers
+        config:
+          headers:
+            x-served-by: ngrok
+`);
+  assert.deepEqual(ruleNames(policy), ["NgrokExpressForwardedHeaders", "Auth"]);
+  assert.equal(JSON.parse(policy).on_http_response[0].actions[0].type, "add-headers");
+});
+
+test("withForwardedHeaders: accepts JSON, and a policy with no on_http_request", () => {
+  const json = JSON.stringify({ on_http_request: [{ name: "Deny", actions: [{ type: "deny" }] }] });
+  assert.deepEqual(ruleNames(withForwardedHeaders(json)), ["NgrokExpressForwardedHeaders", "Deny"]);
+  const responseOnly = withForwardedHeaders("on_http_response: []");
+  assert.deepEqual(ruleNames(responseOnly), ["NgrokExpressForwardedHeaders"]);
+  assert.deepEqual(JSON.parse(responseOnly).on_http_response, []);
+});
+
+test("withForwardedHeaders: rejects a policy it can't add a rule to", () => {
+  assert.throws(() => withForwardedHeaders("on_http_request: [unclosed"), /isn't valid YAML or JSON/);
+  assert.throws(() => withForwardedHeaders("- a list"), /must be a Traffic Policy document/);
+  assert.throws(() => withForwardedHeaders("on_http_request: deny"), /must be a list of rules/);
+});
+
+test("buildListener: forwardedHeaders sends the merged policy; without it the policy is untouched", () => {
+  const withRule = recordingSession();
+  buildListener(withRule.session, { forwardedHeaders: true });
+  const [, sent] = withRule.calls.find(([name]) => name === "trafficPolicy") as [string, string];
+  assert.deepEqual(ruleNames(sent), ["NgrokExpressForwardedHeaders"]);
+
+  const without = recordingSession();
+  buildListener(without.session, { trafficPolicy: "on_http_request: []" });
+  assert.deepEqual(without.calls.find(([name]) => name === "trafficPolicy"), ["trafficPolicy", "on_http_request: []"]);
+});
+
+test("validateEndpoints: forwardedHeaders needs an HTTP endpoint and a usable policy", () => {
+  assert.throws(() => validateEndpoints([{ url: "tcp://1.tcp.ngrok.io:12345", forwardedHeaders: true }]), /only applies to HTTP/);
+  assert.throws(() => validateEndpoints([{ forwardedHeaders: true, trafficPolicy: "on_http_request: deny" }]), /list of rules/);
+  // Without forwardedHeaders, the policy is ngrok's to validate.
+  assert.doesNotThrow(() => validateEndpoints([{ trafficPolicy: "on_http_request: deny" }]));
 });
 
 test("forwardAddr: number becomes a localhost address", () => {
