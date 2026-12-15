@@ -1,6 +1,6 @@
 {
   "name": "@ngrok/express",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Put an Express app online through ngrok in one call, with no separate binary.",
   "license": "MIT",
   "keywords": [
