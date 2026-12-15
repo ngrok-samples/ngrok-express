@@ -3,6 +3,7 @@
 // options. A shared package was weighed and deferred (see DESIGN.md), so fixes
 // to the common logic need making in both places by hand.
 import type { Session } from "@ngrok/ngrok";
+import { parse as parseYaml } from "yaml";
 
 /**
  * Options for one ngrok endpoint. Deliberately minimal: Traffic Policy
@@ -20,6 +21,13 @@ export interface EndpointOptions {
   pooling?: boolean;
   /** A Traffic Policy document, in YAML or JSON. See https://ngrok.com/docs/traffic-policy/. */
   trafficPolicy?: string;
+  /**
+   * Replace any `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host`
+   * a visitor sent with ngrok's own values, at ngrok's edge, so they're safe to
+   * trust with Express's `trust proxy`. Runs before the rules in `trafficPolicy`.
+   * HTTP endpoints only.
+   */
+  forwardedHeaders?: boolean;
   /** Where the endpoint is reachable from. `internal` requires a `url` ending in `.internal`. */
   binding?: "public" | "internal" | "kubernetes";
   /** Set `false` to accept a self-signed or otherwise untrusted certificate from an `https://` upstream. */
@@ -38,6 +46,7 @@ export const ENDPOINT_OPTION_KEYS = {
   url: true,
   pooling: true,
   trafficPolicy: true,
+  forwardedHeaders: true,
   binding: true,
   verifyUpstreamTls: true,
   appProtocol: true,
@@ -101,12 +110,55 @@ export function buildListener(session: Session, opts: EndpointOptions) {
           : session.tcpEndpoint().remoteAddr(parsed.remoteAddr);
 
   if (opts.pooling) builder.poolingEnabled(true);
-  if (opts.trafficPolicy) builder.trafficPolicy(opts.trafficPolicy);
+  const policy = opts.forwardedHeaders ? withForwardedHeaders(opts.trafficPolicy) : opts.trafficPolicy;
+  if (policy) builder.trafficPolicy(policy);
   if (opts.binding) builder.binding(opts.binding);
   if (opts.verifyUpstreamTls !== undefined) builder.verifyUpstreamTls(opts.verifyUpstreamTls);
   // validateEndpoints already rejected appProtocol on a TLS or TCP url.
   if (opts.appProtocol) (builder as ReturnType<Session["httpEndpoint"]>).appProtocol(opts.appProtocol);
   return builder;
+}
+
+// ngrok appends its values to a visitor's X-Forwarded-For and -Proto, and passes
+// a visitor's X-Forwarded-Host through, so Express can read a spoofed value.
+// Removing all three and setting them again replaces ngrok's copies too: ngrok
+// adds nothing after the policy runs (confirmed live). req.host is the public
+// host even if a later rule rewrites Host.
+const FORWARDED_HEADERS_RULE = {
+  name: "NgrokExpressForwardedHeaders",
+  actions: [
+    { type: "remove-headers", config: { headers: ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"] } },
+    {
+      type: "add-headers",
+      config: {
+        headers: {
+          "x-forwarded-for": "${conn.client_ip}",
+          "x-forwarded-proto": "${req.url.scheme}",
+          "x-forwarded-host": "${req.host}",
+        },
+      },
+    },
+  ],
+};
+
+/**
+ * `policy` with the forwarded-headers rule first in `on_http_request`, as JSON.
+ * Parses YAML or JSON, since JSON is valid YAML.
+ */
+export function withForwardedHeaders(policy: string | undefined): string {
+  let doc: unknown;
+  try {
+    doc = policy ? parseYaml(policy) : {};
+  } catch (err) {
+    throw new Error(`trafficPolicy isn't valid YAML or JSON: ${(err as Error).message}`);
+  }
+  doc ??= {};
+  if (typeof doc !== "object" || Array.isArray(doc)) {
+    throw new Error("trafficPolicy must be a Traffic Policy document, such as on_http_request: [...].");
+  }
+  const rules = (doc as Record<string, unknown>).on_http_request ?? [];
+  if (!Array.isArray(rules)) throw new Error("trafficPolicy's on_http_request must be a list of rules.");
+  return JSON.stringify({ ...doc, on_http_request: [FORWARDED_HEADERS_RULE, ...rules] });
 }
 
 export function forwardAddr(upstream: number | string): string {
@@ -120,6 +172,12 @@ export function validateEndpoints(endpoints: EndpointOptions[]): void {
     const parsed = parseEndpointUrl(entry.url);
     if (entry.appProtocol && (parsed.kind === "tls" || parsed.kind === "tcp")) {
       throw new Error(`appProtocol only applies to HTTP endpoints, not "${entry.url}".`);
+    }
+    if (entry.forwardedHeaders) {
+      if (parsed.kind === "tls" || parsed.kind === "tcp") {
+        throw new Error(`forwardedHeaders only applies to HTTP endpoints, not "${entry.url}".`);
+      }
+      withForwardedHeaders(entry.trafficPolicy);
     }
   }
   validateUrlGroups(endpoints);

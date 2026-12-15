@@ -111,6 +111,37 @@ describe("live", { skip, timeout: 60_000 }, () => {
     assertNotSpoofed(seen, tunnel.url);
   });
 
+  test("listen(): with forwardedHeaders, a visitor can't fake req.ip, req.protocol, or req.hostname", async () => {
+    const app = express().set("trust proxy", true).get("/", whatExpressSees);
+    const tunnel = await listen(app, { pooling: true, forwardedHeaders: true });
+    const seen = (await (await fetch(tunnel.url, { headers: spoofed })).json()) as Seen;
+    await tunnel.close();
+    assertNotSpoofed(seen, tunnel.url);
+  });
+
+  test("forward(): with forwardedHeaders and the user's own policy, both apply and nothing is spoofable", async () => {
+    // The user's rule rewrites Host, as people do for apps that reject unfamiliar hosts.
+    const trafficPolicy = `
+on_http_request:
+  - actions:
+      - type: add-headers
+        config:
+          headers:
+            host: rewritten.example
+`;
+    const app = express()
+      .set("trust proxy", "loopback")
+      .get("/", (req, res) => res.json({ ip: req.ip, protocol: req.protocol, hostname: req.hostname, host: req.headers.host }));
+    const server = app.listen(0);
+    const { port } = server.address() as { port: number };
+    const tunnel = await forward(port, { pooling: true, forwardedHeaders: true, trafficPolicy });
+    const seen = (await (await fetch(tunnel.url, { headers: spoofed })).json()) as Seen & { host: string };
+    await tunnel.close();
+    server.close();
+    assert.equal(seen.host, "rewritten.example");
+    assertNotSpoofed(seen, tunnel.url);
+  });
+
   test("listen(): close() doesn't hang on an open WebSocket", async () => {
     const server = http.createServer();
     new WebSocketServer({ server });

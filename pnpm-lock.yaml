@@ -11,6 +11,9 @@ importers:
       '@ngrok/ngrok':
         specifier: ^1.8.1
         version: 1.8.1
+      yaml:
+        specifier: ^2
+        version: 2.9.1
     devDependencies:
       '@types/express':
         specifier: ^5.0.0
@@ -541,6 +544,11 @@ packages:
       utf-8-validate:
         optional: true
 
+  yaml@2.9.1:
+    resolution: {integrity: sha512-3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw==}
+    engines: {node: '>= 14.6'}
+    hasBin: true
+
 snapshots:
 
   '@ngrok/ngrok-android-arm64@1.8.1':
@@ -1024,3 +1032,5 @@ snapshots:
   wrappy@1.0.2: {}
 
   ws@8.23.1: {}
+
+  yaml@2.9.1: {}

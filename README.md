@@ -103,6 +103,7 @@ Both functions take the same options:
 | `url` | `string` | The public URL to request, such as `https://myapp.ngrok.app`: a scheme and host, with no path or port. Omit it to use your account's dev domain. |
 | `pooling` | `boolean` | Share one URL across several endpoints, with ngrok load-balancing traffic between them. Required when more than one endpoint uses the same URL. |
 | `trafficPolicy` | `string` | A [Traffic Policy](https://ngrok.com/docs/traffic-policy/) document, in YAML or JSON. Use it for authentication, IP restrictions, header changes, webhook verification, and more. |
+| `forwardedHeaders` | `boolean` | Replace any `X-Forwarded-*` headers a visitor sent with ngrok's own values, so they're safe to trust. See [`req.protocol` is `http` behind ngrok](#reqprotocol-is-http-behind-ngrok). HTTP endpoints only. |
 | `binding` | `"public" \| "internal" \| "kubernetes"` | Where the endpoint is reachable from. `internal` requires a `url` ending in `.internal` or `.ngrok.direct`. |
 | `verifyUpstreamTls` | `boolean` | Set `false` to accept a self-signed or otherwise untrusted certificate from an `https://` upstream. Verification is on by default. |
 | `appProtocol` | `"http1" \| "http2"` | The protocol ngrok uses to talk to your app. Set `"http2"` for an HTTP/2-only app, such as a gRPC server. HTTP endpoints only. |
@@ -153,6 +154,45 @@ await forward(3000, {
   handleHeartbeat: (latency) => console.log(`ngrok latency: ${latency}ms`),
 });
 ```
+
+## `req.protocol` is `http` behind ngrok
+
+Your app is on an `https://` URL, but `req.protocol` says `http`, `req.ip` is your own machine's address, and links you build from the request (an OAuth redirect URI, for example) come out wrong. That's because requests reach your app through ngrok, and Express ignores the `X-Forwarded-*` headers ngrok sends with the real values until its `trust proxy` setting says to trust them.
+
+### The fix
+
+Turn on `forwardedHeaders`, and set `trust proxy`:
+
+```js
+// With listen():
+app.set("trust proxy", true);
+await listen(app, { forwardedHeaders: true });
+
+// With forward():
+app.set("trust proxy", "loopback");
+await forward(3000, { forwardedHeaders: true });
+```
+
+Use both. Turning on `trust proxy` alone isn't safe, because visitors can send `X-Forwarded-*` headers too, and ngrok passes some of their values through. A visitor who sends `X-Forwarded-Host: evil.example` would set `req.hostname` to `evil.example`, which is enough to point a password-reset link at someone else's site. `forwardedHeaders` adds a rule to your endpoint's [Traffic Policy](https://ngrok.com/docs/traffic-policy/) that removes whatever the visitor sent and sets each header from ngrok's own view of the request. It runs at ngrok's edge, before any rules in your own `trafficPolicy`, so it still gets the public hostname right if your policy rewrites `Host`.
+
+Pick the `trust proxy` value for your mode:
+
+- **With `listen()`, use `true`** (or `1`). `"loopback"` doesn't work there: connections through `listen()` have no IP address to match.
+- **With `forward()`, use `"loopback"`**, so Express only trusts connections from your own machine, which is where ngrok connects from. Don't use `true` or `1`. Your app's port is usually reachable from your network, and anyone there could send headers Express trusts.
+
+### When to skip it
+
+- **Another proxy sits in front of ngrok**, such as Cloudflare or a load balancer. `forwardedHeaders` would replace that proxy's headers, and `req.ip` would be the proxy's address. Configure `trust proxy` for your own chain of proxies instead.
+- **You don't want this library adding to your endpoint's Traffic Policy.** Use the `ngrokForwardedHeaders` middleware instead. It does the same cleanup inside your app: it keeps the last `X-Forwarded-For` and `X-Forwarded-Proto` entries, which are ngrok's, and removes `X-Forwarded-Host`. Add it before your other middleware, with the same `trust proxy` values. It can't tell the public hostname apart from a rewritten `Host`, so if your policy rewrites `Host`, use `forwardedHeaders` instead.
+
+  ```js
+  import { ngrokForwardedHeaders } from "@ngrok/express";
+
+  app.set("trust proxy", "loopback"); // true with listen()
+  app.use(ngrokForwardedHeaders);
+  ```
+
+Use one or the other, not both.
 
 ## Multiple endpoints
 

@@ -39,7 +39,8 @@
     "test": "node -e \"require('fs').rmSync('dist-test', { recursive: true, force: true })\" && tsc -p tsconfig.test.json && cd dist-test && node --test"
   },
   "dependencies": {
-    "@ngrok/ngrok": "^1.8.1"
+    "@ngrok/ngrok": "^1.8.1",
+    "yaml": "^2"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
