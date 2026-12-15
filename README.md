@@ -19,10 +19,10 @@ app.listen(3000, async () => {
 
 1. Sign up at [ngrok.com](https://ngrok.com) and copy your authtoken from [the dashboard](https://dashboard.ngrok.com/get-started/your-authtoken).
 2. Set it as the `NGROK_AUTHTOKEN` environment variable, or pass it in code with the `authtoken` option. The variable is read when you call `forward()` or `listen()`, so loading it from a `.env` file at startup works too.
-3. Install the package:
+3. Install the package, along with Express if your project doesn't have it yet:
 
    ```sh
-   npm install @ngrok/express
+   npm install express @ngrok/express
    ```
 
 Without a `url` option, your app gets your account's dev domain, which stays the same across restarts. That makes it a stable URL to register for webhooks or OAuth callbacks.
