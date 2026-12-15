@@ -479,9 +479,11 @@ nobody asked for, and it's HTTP-only. The README presents it as the fix and the 
 alternative for people who don't want the library adding to their policy. Live tests cover both
 modes, including a user policy that rewrites `Host`.
 
-Still open: raising with the HTTP edge team whether ngrok should overwrite `X-Forwarded-Host` and
-`-Proto` by default, or trust incoming values only from configured IPs. If it does, this option
-becomes redundant but harmless.
+Still open: whether ngrok should overwrite `X-Forwarded-Host` and `-Proto` by default. The gateway
+team says the passthrough is by design but agrees it's a foot-gun and may change the default. An
+internal per-account flag, `ReplaceHttpForwardHeaders`, already gives the opposite default, but
+users can't turn it on themselves. If the default changes, this option becomes redundant but
+harmless.
 
 ## Pre-review pass
 
